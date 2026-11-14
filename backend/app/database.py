@@ -96,6 +96,32 @@ LEGACY_INDEXES = {
     "notes": {"ix_notes_id"},
 }
 
+# Tables a pre-Alembic database may already contain on top of the base schema.
+# The Phase 1 release created project_memory with Base.metadata.create_all, so an
+# upgraded install legitimately has it before the 0002 revision exists.
+LEGACY_OPTIONAL_COLUMNS = {
+    "project_memory": {
+        "id": "INTEGER",
+        "project_key": "VARCHAR(160)",
+        "project_name": "VARCHAR(255)",
+        "architecture_brief": "TEXT",
+        "conventions": "TEXT",
+        "decisions": "TEXT",
+        "known_issues": "TEXT",
+        "index_json": "TEXT",
+        "file_count": "INTEGER",
+        "created_at": "DATETIME",
+        "updated_at": "DATETIME",
+    },
+}
+
+LEGACY_OPTIONAL_INDEXES = {
+    "project_memory": {
+        "ix_project_memory_id",
+        "ix_project_memory_project_key",
+    },
+}
+
 LEGACY_FOREIGN_KEYS = {
     (
         "messages",
@@ -124,8 +150,9 @@ def _validate_legacy_schema(inspector) -> None:
     original NOVA schema before stamping it with Alembic.
     """
 
-    expected_tables = set(LEGACY_COLUMNS)
     actual_tables = set(inspector.get_table_names())
+    optional_present = actual_tables & set(LEGACY_OPTIONAL_COLUMNS)
+    expected_tables = set(LEGACY_COLUMNS) | optional_present
 
     if actual_tables != expected_tables:
         raise RuntimeError(
@@ -134,7 +161,13 @@ def _validate_legacy_schema(inspector) -> None:
             f"found {sorted(actual_tables)}."
         )
 
-    for table, expected_columns in LEGACY_COLUMNS.items():
+    expected_columns_by_table = dict(LEGACY_COLUMNS)
+    expected_indexes_by_table = dict(LEGACY_INDEXES)
+    for table in optional_present:
+        expected_columns_by_table[table] = LEGACY_OPTIONAL_COLUMNS[table]
+        expected_indexes_by_table[table] = LEGACY_OPTIONAL_INDEXES[table]
+
+    for table, expected_columns in expected_columns_by_table.items():
 
         columns = inspector.get_columns(table)
 
@@ -175,7 +208,7 @@ def _validate_legacy_schema(inspector) -> None:
             for index in inspector.get_indexes(table)
         }
 
-        if actual_indexes != LEGACY_INDEXES[table]:
+        if actual_indexes != expected_indexes_by_table[table]:
             raise RuntimeError(
                 f"Unexpected indexes in table '{table}'."
             )
@@ -274,9 +307,11 @@ def ensure_schema(database_url: str | None = None) -> None:
     finally:
         inspector_engine.dispose()
 
-    # Only stamp a verified legacy database.
+    # Only stamp a verified legacy database, and stamp the initial revision rather than
+    # head: a legacy database may already contain tables added by later revisions
+    # (project_memory), so the remaining migrations must still run and stay idempotent.
     if existing_tables and not has_alembic_version:
-        command.stamp(config, "head")
+        command.stamp(config, "0001_initial")
 
     # Apply pending migrations.
     command.upgrade(config, "head")
