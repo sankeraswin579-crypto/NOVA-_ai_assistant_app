@@ -14,6 +14,7 @@ interface Window {
     listProjectTests: (projectId: string) => Promise<{ id: string; label: string }[]>
     runProjectTest: (projectId: string, commandId: string, approved: boolean) => Promise<{ approved: boolean; command?: string; exitCode?: number | null; output: string }>
     sanitizeProjectText: (projectId: string, text: string) => Promise<string>
+    indexProject: (projectId: string) => Promise<{ name: string; fileCount: number; files: ProjectFile[] }>
   }
 }
 

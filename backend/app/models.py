@@ -44,6 +44,20 @@ class DocumentChunk(Base):
     embedding_model = Column(String(160), nullable=False)
     document = relationship("Document", backref="chunks")
 
+class ProjectMemory(Base):
+    __tablename__ = "project_memory"
+    id = Column(Integer, primary_key=True, index=True)
+    project_key = Column(String(160), unique=True, index=True, nullable=False)
+    project_name = Column(String(255), nullable=False, default="")
+    architecture_brief = Column(Text, nullable=False, default="")
+    conventions = Column(Text, nullable=False, default="")
+    decisions = Column(Text, nullable=False, default="[]")
+    known_issues = Column(Text, nullable=False, default="[]")
+    index_json = Column(Text, nullable=False, default="{}")
+    file_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
 class AgentRun(Base):
     __tablename__ = "agent_runs"
     id = Column(Integer, primary_key=True, index=True)

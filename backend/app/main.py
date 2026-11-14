@@ -9,18 +9,21 @@ from sqlalchemy import desc
 import json
 from .config import settings
 from .database import Base, SessionLocal, engine as db_engine, get_db
-from .models import AgentRun, Conversation, Message, Note, Document
+from .models import AgentRun, Conversation, Message, Note, Document, ProjectMemory
 from .schemas import (
     AgentExecutionRequest, AgentRunCreate, AgentRunEventCreate, AgentRunOut,
     AgentRunStatusUpdate, ChatRequest, ConversationOut, NoteIn, NoteOut,
-    DocumentIn, ProjectProposalOut, ProjectProposalRequest, ProjectTestExplanationRequest, WriterRequest,
+    DocumentIn, ProjectMemoryIn, ProjectMemoryOut, ProjectProposalOut, ProjectProposalRequest,
+    ProjectTestExplanationRequest, RepositoryIndexRequest, WriterRequest,
 )
 from .assistant import (
     _contains_sensitive_project_value, generate_agent_response,
     generate_project_proposal, generate_reply,
 )
 from .ai_engine import AIEngineError, ProviderName, engine, provider_status
+from .project_memory import get_memory, memory_brief, serialize_memory, upsert_memory
 from .rag import DocumentIngestionError, extract_document_text, index_document, retrieve_context
+from .repo_intel import build_repository_index
 
 Base.metadata.create_all(bind=db_engine)
 app = FastAPI(title="Nova AI API", version="1.0.0", description="Local-first assistant API")
@@ -322,7 +325,7 @@ async def propose_project_changes(payload: ProjectProposalRequest, request: Requ
     return {"changes": changes}
 
 @app.post("/api/agents/execute")
-async def execute_project_agent(payload: AgentExecutionRequest, request: Request):
+async def execute_project_agent(payload: AgentExecutionRequest, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
     try:
         reply = await generate_agent_response(
@@ -330,6 +333,7 @@ async def execute_project_agent(payload: AgentExecutionRequest, request: Request
             payload.task,
             [file.model_dump() for file in payload.project_files],
             payload.agent_context,
+            repo_brief=_agent_repository_brief(db, payload),
         )
     except AIEngineError as error:
         raise HTTPException(error.status_code, str(error)) from error
@@ -426,6 +430,91 @@ async def explain_project_tests(payload: ProjectTestExplanationRequest, request:
     except AIEngineError as error:
         raise HTTPException(error.status_code, str(error)) from error
     return {"reply": reply, "model": model}
+
+def _agent_repository_brief(db: Session, payload: AgentExecutionRequest) -> str:
+    """Combine stored project memory with a fresh index of the supplied files."""
+    sections = []
+    if payload.project_key:
+        memory = get_memory(db, payload.project_key)
+        if memory:
+            sections.append(memory_brief(memory))
+    if payload.project_files:
+        index = build_repository_index(
+            [file.model_dump() for file in payload.project_files],
+            project_name=payload.project_name or payload.project_key or "",
+        )
+        sections.append(index["brief"])
+    return "\n\n".join(section for section in sections if section)[:12000]
+
+@app.post("/api/projects/intelligence")
+def project_intelligence(payload: RepositoryIndexRequest, request: Request):
+    require_local_agent_tools(request)
+    # File bodies are redacted on-device before they get here and are never stored or
+    # returned: the response holds derived structure only. Source that merely mentions
+    # credential-like names is therefore still indexable.
+    return build_repository_index(
+        [file.model_dump() for file in payload.project_files],
+        project_name=payload.project_name,
+    )
+
+@app.get("/api/projects/memory", response_model=list[ProjectMemoryOut])
+def list_project_memory(request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    memories = db.query(ProjectMemory).order_by(desc(ProjectMemory.updated_at)).limit(50).all()
+    return [serialize_memory(memory) for memory in memories]
+
+@app.get("/api/projects/memory/{project_key}", response_model=ProjectMemoryOut)
+def read_project_memory(project_key: str, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    try:
+        memory = get_memory(db, project_key)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    if not memory:
+        raise HTTPException(404, "No project memory is stored for this project.")
+    return serialize_memory(memory)
+
+@app.put("/api/projects/memory/{project_key}", response_model=ProjectMemoryOut)
+def save_project_memory(
+    project_key: str,
+    payload: ProjectMemoryIn,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    require_local_agent_tools(request)
+    notes = [payload.conventions, *payload.decisions, *payload.known_issues]
+    if any(_contains_sensitive_project_value(value) for value in notes):
+        raise HTTPException(422, "Project memory notes cannot contain credentials or secrets.")
+    index = build_repository_index(
+        [file.model_dump() for file in payload.project_files],
+        project_name=payload.project_name,
+    ) if payload.project_files else None
+    try:
+        memory = upsert_memory(
+            db,
+            project_key,
+            project_name=payload.project_name,
+            conventions=payload.conventions,
+            decisions=payload.decisions,
+            known_issues=payload.known_issues,
+            index=index,
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return serialize_memory(memory)
+
+@app.delete("/api/projects/memory/{project_key}")
+def delete_project_memory(project_key: str, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    try:
+        memory = get_memory(db, project_key)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    if not memory:
+        raise HTTPException(404, "No project memory is stored for this project.")
+    db.delete(memory)
+    db.commit()
+    return {"deleted": True, "project_key": memory.project_key}
 
 @app.get("/api/notes", response_model=list[NoteOut])
 def list_notes(db: Session = Depends(get_db)):

@@ -69,7 +69,7 @@ function resolveProjectPath(root, relativePath) {
   return absolutePath
 }
 
-async function assertRegularProjectFile(root, relativePath) {
+async function assertRegularProjectFile(root, relativePath, { maxSize = 20000 } = {}) {
   const absolutePath = resolveProjectPath(root, relativePath)
   let current = root
   for (const segment of relativePath.split(/[\\/]/)) {
@@ -84,8 +84,8 @@ async function assertRegularProjectFile(root, relativePath) {
     throw new Error('Project file must stay inside the selected folder.')
   }
   const metadata = await fs.promises.lstat(absolutePath)
-  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 20000) {
-    throw new Error('Project files must be regular files smaller than 20 KB.')
+  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > maxSize) {
+    throw new Error(`Project files must be regular files smaller than ${Math.round(maxSize / 1024)} KB.`)
   }
   return { absolutePath, relativePath: relativeRealPath }
 }
@@ -139,6 +139,32 @@ async function readProjectFiles(root, paths, { maxFiles = 8, maxCharacters = 400
     })
   }
   return files
+}
+
+async function collectIndexFiles(root, files, { maxFiles = 400, maxCharactersPerFile = 8000, maxTotalCharacters = 1_200_000, maxFileSize = 2_000_000 } = {}) {
+  if (!Array.isArray(files) || files.length > 1000) throw new Error('Invalid project file list.')
+  const collected = []
+  let totalCharacters = 0
+  for (const relativePath of files.slice(0, maxFiles)) {
+    try {
+      const { absolutePath, relativePath: safePath } = await assertRegularProjectFile(root, relativePath, {
+        maxSize: maxFileSize,
+      })
+      const { content } = sanitizeContent(await fs.promises.readFile(absolutePath, 'utf8'))
+      const truncated = content.slice(0, maxCharactersPerFile)
+      if (totalCharacters + truncated.length > maxTotalCharacters) break
+      totalCharacters += truncated.length
+      collected.push({
+        path: safePath.split(path.sep).join('/'),
+        content: truncated,
+        truncated: truncated.length < content.length,
+      })
+    } catch {
+      // Indexing is best-effort: skip files that vanished, grew past the read cap,
+      // or are symlinked instead of failing the whole repository scan.
+    }
+  }
+  return collected
 }
 
 function searchScore(query, relativePath, content) {
@@ -343,6 +369,7 @@ function testEnvironment(environment) {
 module.exports = {
   applyApprovedChange,
   approvedTestCommand,
+  collectIndexFiles,
   detectTestCommands,
   isAllowedFile,
   readProjectFiles,

@@ -83,6 +83,13 @@ ipcMain.handle('nova:retrieve-project-context', async (event, projectId, files, 
   return projectAccess.retrieveRelevantFiles(projectRoot, files, query, selectedPaths)
 })
 
+ipcMain.handle('nova:index-project', async (event, projectId) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const project = await projectAccess.scanProject(projectRoot)
+  const files = await projectAccess.collectIndexFiles(projectRoot, project.files)
+  return { name: project.name, fileCount: project.files.length, files }
+})
+
 ipcMain.handle('nova:sanitize-project-text', (event, projectId, text) => {
   guardProjectAction(event, projectId)
   if (typeof text !== 'string' || text.length > 100000) throw new Error('Text is too large to sanitize.')

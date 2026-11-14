@@ -90,6 +90,8 @@ export default function AgentCommandCenter({ project, selectedPaths, onChoosePro
         task: agentTask,
         project_files: files.map(({ path, content }) => ({ path, content })),
         agent_context: agentContext.slice(0, 20000),
+        project_name: project?.name || '',
+        project_key: project?.name || null,
       }),
     })
     return result.reply
