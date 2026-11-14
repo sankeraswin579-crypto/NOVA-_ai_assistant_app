@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, Check, ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen, Play, RefreshCw, Search, ShieldCheck, WandSparkles, X } from 'lucide-react'
-import { apiAtBaseUrl, getApiBaseUrl, isLocalApiBaseUrl } from './api'
+import { Activity, Check, ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen, GitBranch, Play, RefreshCw, Search, ShieldCheck, WandSparkles, X } from 'lucide-react'
+import {
+  apiAtBaseUrl, fetchProjectMemory, fetchRepositoryIndex, getApiBaseUrl, isLocalApiBaseUrl,
+  saveProjectMemory, type ProjectMemoryRecord, type RepositoryIndex,
+} from './api'
 
 type Project = { id: string; name: string; files: string[] }
 type ProjectFile = { path: string; content: string; containsSensitiveData?: boolean; truncated?: boolean }
@@ -15,6 +18,10 @@ type Props = {
   onTogglePath: (path: string) => void
 }
 type TreeNode = { name: string; path: string; files: string[]; folders: Map<string, TreeNode> }
+
+function splitLines(value: string): string[] {
+  return value.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 50)
+}
 
 function makeTree(files: string[]): TreeNode {
   const root: TreeNode = { name: '', path: '', files: [], folders: new Map() }
@@ -74,6 +81,13 @@ export default function ProjectWorkspace({ project, selectedPaths, onChooseProje
   const [testOutput, setTestOutput] = useState('')
   const [explanation, setExplanation] = useState('')
   const [error, setError] = useState('')
+  const [intel, setIntel] = useState<RepositoryIndex | null>(null)
+  const [intelFiles, setIntelFiles] = useState<ProjectFile[]>([])
+  const [memory, setMemory] = useState<ProjectMemoryRecord | null>(null)
+  const [conventions, setConventions] = useState('')
+  const [decisions, setDecisions] = useState('')
+  const [knownIssues, setKnownIssues] = useState('')
+  const [intelBusy, setIntelBusy] = useState(false)
   const tree = useMemo(()=>makeTree(project?.files||[]),[project?.files])
 
   useEffect(()=>{
@@ -86,6 +100,31 @@ export default function ProjectWorkspace({ project, selectedPaths, onChooseProje
     if (!project || !window.novaDesktop?.listProjectTests) { setCommands([]); return }
     void window.novaDesktop.listProjectTests(project.id).then(setCommands).catch(e=>setError(e instanceof Error?e.message:'Could not inspect test commands'))
   },[project?.name, project?.files])
+
+  useEffect(()=>{
+    setIntel(null)
+    setIntelFiles([])
+    setMemory(null)
+    setConventions('')
+    setDecisions('')
+    setKnownIssues('')
+    if (!project) return
+    let cancelled = false
+    void (async()=>{
+      try {
+        const base = await getApiBaseUrl()
+        if (!isLocalApiBaseUrl(base)) return
+        const stored = await fetchProjectMemory(base, project.name)
+        if (cancelled || !stored) return
+        setMemory(stored)
+        setConventions(stored.conventions)
+        setDecisions(stored.decisions.join('\n'))
+        setKnownIssues(stored.known_issues.join('\n'))
+        if (stored.index && 'files' in stored.index) setIntel(stored.index as RepositoryIndex)
+      } catch { /* stored project memory is optional */ }
+    })()
+    return ()=>{cancelled=true}
+  },[project?.name])
 
   useEffect(()=>{
     let cancelled = false
@@ -104,6 +143,41 @@ export default function ProjectWorkspace({ project, selectedPaths, onChooseProje
       const [file] = await window.novaDesktop.readProjectFiles(project!.id,[path])
       setActiveFile(file || null)
     } catch (e) { setError(e instanceof Error?e.message:'Could not read project file') }
+  }
+
+  async function analyseRepository() {
+    if (!project || intelBusy || !window.novaDesktop?.indexProject) return
+    setIntelBusy(true);setError('')
+    try {
+      const base = await getApiBaseUrl()
+      if (!isLocalApiBaseUrl(base)) throw new Error('Repository intelligence is restricted to a local Nova API.')
+      const bundle = await window.novaDesktop.indexProject(project.id)
+      if (!bundle.files.length) throw new Error('No supported source files were found to index.')
+      const index = await fetchRepositoryIndex(base, project.name, bundle.files.map(({path,content})=>({path,content})))
+      setIntelFiles(bundle.files)
+      setIntel(index)
+    } catch(e) { setError(e instanceof Error?e.message:'Could not index this repository') }
+    finally { setIntelBusy(false) }
+  }
+
+  async function persistMemory() {
+    if (!project || intelBusy || !window.novaDesktop?.indexProject) return
+    setIntelBusy(true);setError('')
+    try {
+      const base = await getApiBaseUrl()
+      if (!isLocalApiBaseUrl(base)) throw new Error('Project memory is restricted to a local Nova API.')
+      const files = intelFiles.length ? intelFiles : (await window.novaDesktop.indexProject(project.id)).files
+      if (!files.length) throw new Error('No supported source files were found to index.')
+      const stored = await saveProjectMemory(base, project.name, {
+        project_name: project.name,
+        conventions: conventions.trim(),
+        decisions: splitLines(decisions),
+        known_issues: splitLines(knownIssues),
+        project_files: files.map(({path,content})=>({path,content})),
+      })
+      setMemory(stored)
+    } catch(e) { setError(e instanceof Error?e.message:'Could not save project memory') }
+    finally { setIntelBusy(false) }
   }
 
   async function proposeChanges() {
@@ -189,6 +263,7 @@ export default function ProjectWorkspace({ project, selectedPaths, onChooseProje
         <div className="panel project-file-panel"><div className="panel-title"><FolderOpen size={16}/><strong>Project files</strong></div>{query.trim()?<div className="project-search-results">{results.map(result=><button key={result.path} onClick={()=>void openFile(result.path)}><strong>{result.path}</strong><span>{result.snippet}</span></button>)}{!results.length&&<div className="empty-panel">No matching files.</div>}</div>:<div className="project-tree"><ProjectTree node={tree} depth={0} activePath={activePath} selectedPaths={selectedPaths} onSelect={path=>void openFile(path)} onTogglePath={onTogglePath}/>{!project.files.length&&<div className="empty-panel">No supported source files found.</div>}</div>}<div className="project-security-note"><ShieldCheck size={14}/> Sensitive filenames and values are excluded or redacted.</div></div>
         <div className="project-tools-column">
           <div className="panel project-preview"><div className="panel-title"><FileCode2 size={16}/><strong>{activePath||'File preview'}</strong></div>{activeFile?.containsSensitiveData&&<div className="project-redaction">Sensitive values are redacted; this file cannot be used for code proposals.</div>}{activeFile?.truncated&&<div className="project-redaction">Preview truncated at the safe 10,000 character limit.</div>}<pre>{activeFile?.content||'Select a file to preview it locally.'}</pre></div>
+          <div className="panel project-intelligence"><div className="panel-title"><GitBranch size={16}/><strong>Repository intelligence</strong></div>{intel?<><div className="intel-summary"><span>{intel.indexed_files} modules</span><span>{intel.total_lines} lines</span><span>{Object.keys(intel.languages).length} languages</span></div>{!!intel.frameworks.length&&<p className="intel-line"><strong>Frameworks</strong>{intel.frameworks.join(', ')}</p>}{!!intel.entry_points.length&&<p className="intel-line"><strong>Entry points</strong>{intel.entry_points.join(', ')}</p>}{!!intel.hotspots.length&&<p className="intel-line"><strong>Most imported</strong>{intel.hotspots.slice(0,3).map(item=>`${item.path} (${item.imported_by})`).join(', ')}</p>}<details className="intel-modules"><summary>Module map · {intel.files.length} files</summary><ul>{intel.files.slice(0,20).map(file=><li key={file.path}><code>{file.path}</code><span>{file.language} · {file.lines} lines · {file.symbols.length} symbols · {file.internal_dependencies.length} internal imports</span></li>)}</ul></details></>:<p>Index the project structure, symbols and imports so Nova's agents plan against the real module layout instead of guessing.</p>}<button className="subtle-button" disabled={intelBusy} onClick={()=>void analyseRepository()}>{intelBusy?<><Activity size={13}/> Working…</>:<><GitBranch size={13}/> {intel?'Re-index repository':'Analyse repository'}</>}</button><label className="intel-field">Project conventions<textarea rows={2} maxLength={4000} value={conventions} onChange={e=>setConventions(e.target.value)} placeholder="Naming, structure and constraints agents must follow..."/></label><label className="intel-field">Decisions (one per line)<textarea rows={2} maxLength={3000} value={decisions} onChange={e=>setDecisions(e.target.value)} placeholder="Choices already made for this project..."/></label><label className="intel-field">Known issues (one per line)<textarea rows={2} maxLength={3000} value={knownIssues} onChange={e=>setKnownIssues(e.target.value)} placeholder="Open bugs, risks or gaps..."/></label><button className="primary-button" disabled={intelBusy} onClick={()=>void persistMemory()}>Save to project memory</button><p className="project-security-note"><ShieldCheck size={13}/> {memory?`Saved ${new Date(memory.updated_at).toLocaleString()} · agents receive this brief`:'Stored locally: only the derived index and your notes are saved.'}</p></div>
           <div className="panel project-proposal"><div className="panel-title"><WandSparkles size={16}/><strong>AI code proposal</strong></div><textarea value={task} onChange={e=>setTask(e.target.value)} rows={3} maxLength={4000} placeholder="Describe a small change for the selected files..."/><button className="primary-button" disabled={busy||!task.trim()} onClick={()=>void proposeChanges()}>{busy?<><Activity size={14}/> Working…</>:<>Generate proposal</>}</button><p>Nova only proposes changes. Each file requires a separate approval and backup before writing.</p></div>
           {proposals.map(proposal=><article className="panel proposal-card" key={proposal.path}><div className="proposal-heading"><div><strong>{proposal.path}</strong><span>{proposal.summary}</span></div><button className="subtle-button" onClick={()=>setProposals(current=>current.filter(item=>item!==proposal))}><X size={13}/> Reject</button></div><div className="proposal-diff"><div><strong>Before</strong><pre>{proposal.original_content}</pre></div><div><strong>After</strong><pre>{proposal.proposed_content}</pre></div></div><button className="primary-button" onClick={()=>void applyProposal(proposal)}><Check size={14}/> Approve, back up & apply</button></article>)}
           <div className="panel project-tests"><div className="panel-title"><Play size={16}/><strong>Testing assistant</strong></div>{commands.length?commands.map(command=><div className="test-command" key={command.id}><code>{command.label}</code><button className="subtle-button" disabled={busy} onClick={()=>void runTest(command)}><Play size={12}/> Review & run</button></div>):<p>No recognised test runner or project test script found.</p>}<p>Running tests can execute code defined by the project. Nova always asks for approval first.</p>{testResult&&<strong className={`test-result ${testResult.includes('Passed')?'success':''}`}>{testResult}</strong>}{testOutput&&<><pre className="test-output">{testOutput}</pre><button className="subtle-button" disabled={busy} onClick={()=>void explainFailure()}>Ask Nova to explain failure</button></>}{explanation&&<div className="test-explanation">{explanation}</div>}</div>

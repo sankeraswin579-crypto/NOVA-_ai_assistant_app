@@ -13,4 +13,5 @@ contextBridge.exposeInMainWorld('novaDesktop', {
   listProjectTests: (projectId) => ipcRenderer.invoke('nova:list-project-tests', projectId),
   runProjectTest: (projectId, commandId, approved) => ipcRenderer.invoke('nova:run-project-test', projectId, commandId, approved),
   sanitizeProjectText: (projectId, text) => ipcRenderer.invoke('nova:sanitize-project-text', projectId, text),
+  indexProject: (projectId) => ipcRenderer.invoke('nova:index-project', projectId),
 })

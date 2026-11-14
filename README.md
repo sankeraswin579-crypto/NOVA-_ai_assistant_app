@@ -9,6 +9,8 @@ A cinematic dark-mode AI workspace with a React web UI, FastAPI backend, SQLite 
 - Strict local-only default; cloud requests require an explicit mode change
 - Read-only desktop project context for asking Nova questions about selected source files
 - Project explorer with filtered tree, filename/content search, and import-aware local context retrieval
+- Repository intelligence: a deterministic map of files, symbols, imports, hotspots, entry points, and frameworks
+- Project memory: stored architecture brief, conventions, decisions, and known issues that every agent run receives
 - AI code-change proposals with per-file review, explicit OS confirmation, stale-file checks, and backups
 - Approved project test runs with bounded output and optional local-model failure explanations
 - Supervised Agent Command Center with Architect, Developer, QA, and Security roles, shared task logs, and per-change approvals
@@ -142,6 +144,11 @@ The desktop app defaults to its bundled local API. Do not expose the API publicl
 
 ### Work with a local project
 In the desktop app, choose **Project Explorer** or the folder icon in chat and select a folder. The explorer displays supported source/configuration files, searches filenames and contents on-device, previews selected files, and uses local import references to retrieve relevant related files for chat (up to 8 files / 40,000 characters). Common build/dependency folders, lockfiles, environment files, sensitive filenames, symlinks, and likely credential values are excluded or redacted. Project context is sent only to a loopback Nova API and a loopback Ollama endpoint; file contents are not saved to chat history.
+
+### Build repository intelligence and project memory
+In **Project Explorer**, choose **Analyse repository**. The desktop shell reads up to 400 supported files (4,000 characters each, 800,000 characters total), redacts likely credentials with the same rules as every other project read, and sends them to the loopback API's `POST /api/projects/intelligence` endpoint. The backend parses them without any model call: Python symbols come from `ast`, TypeScript/JavaScript/Go/Rust/Java symbols from targeted patterns, imports are resolved to real project files, and the result is a module map with languages, frameworks, entry points, and the most-imported modules, plus a compact architecture brief capped at 6,000 characters.
+
+**Save to project memory** stores that brief with your own conventions, decisions, and known issues in SQLite (`PUT /api/projects/memory/{project_key}`). Only the derived index and your notes are stored, never raw file contents, and the same credential checks apply to both. Agent runs started from **Agent Command Center** send the project key with each request, so Architect, QA, and Security receive the stored memory plus a fresh index of the files they were given. Read memory back with `GET /api/projects/memory/{project_key}`, list it with `GET /api/projects/memory`, and remove it with `DELETE /api/projects/memory/{project_key}`. These routes are disabled unless `NOVA_LOCAL_PROJECT_TOOLS=1` is set and accept only local callers.
 
 Nova starts in read-only mode. To request an AI change, select safe source files, describe the task, and review each before/after proposal. Every file requires its own approval in an operating-system confirmation dialog; Nova verifies the file has not changed and creates a backup under the desktop app's user-data `project-backups` folder before applying it. Sensitive or truncated files cannot be written through proposals.
 

@@ -177,3 +177,23 @@ test('project IPC rejects an untrusted renderer and subframe', () => {
   assert.throws(()=>assertProjectId('project-a','project-b'),/project changed/)
   assert.doesNotThrow(()=>assertProjectId('project-a','project-a'))
 })
+
+test('repository index collection reads supported files, redacts secrets, and caps size', async () => {
+  await withProject(async root => {
+    await fs.mkdir(path.join(root, 'src'))
+    await fs.writeFile(path.join(root, 'src', 'app.py'), 'import os\n' + 'x'.repeat(9000))
+    await fs.writeFile(path.join(root, 'src', 'config.ts'), 'export const API_KEY = "private-value"')
+    await fs.writeFile(path.join(root, 'src', 'secret-notes.md'), 'hidden')
+    const project = await access.scanProject(root)
+    const files = await access.collectIndexFiles(root, project.files, { maxCharactersPerFile: 4000 })
+    assert.deepEqual(files.map(file => file.path), ['src/app.py', 'src/config.ts'])
+    assert.equal(files[0].content.length, 4000)
+    const [defaultCapped] = await access.collectIndexFiles(root, project.files)
+    assert.equal(defaultCapped.content.length, 8000)
+    assert.match(files[1].content, /\[REDACTED\]/)
+    assert.doesNotMatch(files[1].content, /private-value/)
+    assert.equal((await access.collectIndexFiles(root, project.files, { maxFiles: 1 })).length, 1)
+    assert.deepEqual(await access.collectIndexFiles(root, project.files, { maxTotalCharacters: 10 }), [])
+    await assert.rejects(access.collectIndexFiles(root, 'not-a-list'), /Invalid project file list/)
+  })
+})

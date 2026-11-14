@@ -99,7 +99,10 @@ def test_project_proposal_requires_local_tools_and_only_proposes_supplied_files(
     assert response.json()["changes"][0]["proposed_content"] == "print('hello, Nova')"
 
 def test_agent_execution_is_local_only_and_uses_selected_role(monkeypatch):
-    async def fake_agent(agent, task, files, context=""):
+    captured = {}
+
+    async def fake_agent(agent, task, files, context="", repo_brief=""):
+        captured["repo_brief"] = repo_brief
         assert agent == "architect"
         assert task == "Plan this change"
         assert files == [{"path": "main.py", "content": "print('safe')"}]
@@ -263,3 +266,116 @@ def test_project_context_never_goes_to_a_remote_model_endpoint(monkeypatch):
         ))
     with pytest.raises(RuntimeError, match="local Ollama URL"):
         asyncio.run(generate_project_proposal("Change it", [{"path": "main.py", "content": "safe"}]))
+
+def test_project_intelligence_requires_local_tools_and_maps_the_repository(monkeypatch):
+    payload = {
+        "project_name": "sample-project",
+        "project_files": [
+            {"path": "backend/app/main.py", "content": "from .assistant import generate_reply\n\nclass Api:\n    def health(self):\n        return 'ok'\n\ndef build():\n    return Api()\n"},
+            {"path": "backend/app/assistant.py", "content": "def generate_reply(message):\n    return message\n"},
+            {"path": "frontend/src/App.tsx", "content": "import { api } from './api'\nexport function App() {\n  return api\n}\n"},
+            {"path": "frontend/src/api.ts", "content": "export const api = 1\n"},
+            {"path": "backend/requirements.txt", "content": "fastapi>=0.115\nuvicorn[standard]>=0.30\n"},
+        ],
+    }
+
+    assert client.post("/api/projects/intelligence", json=payload).status_code == 403
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    response = client.post("/api/projects/intelligence", json=payload)
+    assert response.status_code == 200
+    index = response.json()
+    assert index["indexed_files"] == 5
+    assert index["languages"]["python"] == 2
+    assert "fastapi" in index["frameworks"] and "uvicorn" in index["frameworks"]
+    assert "backend/app/main.py" in index["entry_points"]
+    assert {"path": "backend/app/assistant.py", "imported_by": 1} in index["hotspots"]
+    assert ["frontend/src/App.tsx", "frontend/src/api.ts"] in index["edges"]
+    main_file = next(file for file in index["files"] if file["path"] == "backend/app/main.py")
+    assert {"name": "Api", "kind": "class", "line": 3} in main_file["symbols"]
+    assert "backend/app/assistant.py" in main_file["internal_dependencies"]
+    assert "backend/app/main.py" in index["brief"]
+    assert len(index["brief"]) <= 6000
+
+
+def test_project_intelligence_is_local_and_never_echoes_file_bodies(monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    flagged = client.post("/api/projects/intelligence", json={
+        "project_name": "sample",
+        "project_files": [{"path": "config.py", "content": 'API_KEY = "credential-value"\ndef load():\n    return 1\n'}],
+    })
+    assert flagged.status_code == 200
+    assert "credential-value" not in flagged.text
+    remote_client = TestClient(app, client=("192.0.2.10", 1234))
+    remote = remote_client.post("/api/projects/intelligence", json={
+        "project_name": "sample",
+        "project_files": [{"path": "main.py", "content": "print('safe')"}],
+    })
+    assert remote.status_code == 403
+    untrusted = client.post("/api/projects/intelligence", headers={"Origin": "https://untrusted.example"}, json={
+        "project_name": "sample",
+        "project_files": [{"path": "main.py", "content": "print('safe')"}],
+    })
+    assert untrusted.status_code == 403
+
+
+def test_project_memory_round_trip_feeds_agents_and_stays_local(monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    saved = client.put("/api/projects/memory/Sample Project", json={
+        "project_name": "Sample Project",
+        "conventions": "Keep the API local-only and behind explicit approvals.",
+        "decisions": ["Agents run sequentially on the local Ollama model."],
+        "known_issues": ["No integration test against a real database."],
+        "project_files": [
+            {"path": "app/main.py", "content": "from .assistant import generate_reply\ndef health():\n    return 'ok'\n"},
+            {"path": "app/assistant.py", "content": "def generate_reply(message):\n    return message\n"},
+        ],
+    })
+    assert saved.status_code == 200
+    memory = saved.json()
+    assert memory["project_key"] == "sample-project"
+    assert memory["file_count"] == 2
+    assert "app/main.py" in memory["architecture_brief"]
+    assert memory["decisions"] == ["Agents run sequentially on the local Ollama model."]
+
+    fetched = client.get("/api/projects/memory/sample-project")
+    assert fetched.status_code == 200
+    assert fetched.json()["conventions"].startswith("Keep the API local-only")
+    assert any(item["project_key"] == "sample-project" for item in client.get("/api/projects/memory").json())
+
+    captured = {}
+
+    async def fake_agent(agent, task, files, context="", repo_brief=""):
+        captured["repo_brief"] = repo_brief
+        return "Plan: keep the API local."
+
+    monkeypatch.setattr("app.main.generate_agent_response", fake_agent)
+    executed = client.post("/api/agents/execute", json={
+        "agent": "architect",
+        "task": "Plan the next change",
+        "project_key": "sample-project",
+        "project_name": "Sample Project",
+        "project_files": [{"path": "app/main.py", "content": "def health():\n    return 'ok'\n"}],
+    })
+    assert executed.status_code == 200
+    assert "Conventions and constraints" in captured["repo_brief"]
+    assert "No integration test against a real database." in captured["repo_brief"]
+    assert "app/main.py" in captured["repo_brief"]
+
+    assert client.delete("/api/projects/memory/sample-project").status_code == 200
+    assert client.get("/api/projects/memory/sample-project").status_code == 404
+    remote_client = TestClient(app, client=("192.0.2.10", 1234))
+    assert remote_client.get("/api/projects/memory").status_code == 403
+
+
+def test_project_memory_rejects_sensitive_notes_and_oversized_entries(monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    secret = client.put("/api/projects/memory/secret-project", json={
+        "project_name": "Secret project",
+        "conventions": 'API_KEY = "credential-value"',
+    })
+    assert secret.status_code == 422
+    oversized = client.put("/api/projects/memory/sample", json={
+        "project_name": "Sample",
+        "decisions": ["x" * 400],
+    })
+    assert oversized.status_code == 422

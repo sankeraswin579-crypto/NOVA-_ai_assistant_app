@@ -100,4 +100,72 @@ export async function streamApi(
     }
   }
 }
+export type RepositorySymbol = { name: string; kind: string; line: number }
+export type RepositoryFileEntry = {
+  path: string
+  language: string
+  lines: number
+  symbols: RepositorySymbol[]
+  imports: string[]
+  internal_dependencies: string[]
+}
+export type RepositoryIndex = {
+  project_name: string
+  file_count: number
+  indexed_files: number
+  total_lines: number
+  languages: Record<string, number>
+  frameworks: string[]
+  entry_points: string[]
+  files: RepositoryFileEntry[]
+  edges: [string, string][]
+  hotspots: { path: string; imported_by: number }[]
+  brief: string
+  truncated: boolean
+}
+export type ProjectMemoryRecord = {
+  project_key: string
+  project_name: string
+  architecture_brief: string
+  conventions: string
+  decisions: string[]
+  known_issues: string[]
+  file_count: number
+  index: RepositoryIndex | Record<string, never>
+  updated_at: string
+}
+export async function fetchRepositoryIndex(
+  base: string,
+  projectName: string,
+  files: { path: string; content: string }[],
+): Promise<RepositoryIndex> {
+  return apiAtBaseUrl<RepositoryIndex>(base, '/api/projects/intelligence', {
+    method: 'POST',
+    body: JSON.stringify({ project_name: projectName, project_files: files }),
+    redirect: 'error',
+  })
+}
+export async function fetchProjectMemory(base: string, projectKey: string): Promise<ProjectMemoryRecord | null> {
+  const response = await fetch(`${base}/api/projects/memory/${encodeURIComponent(projectKey)}`, { redirect: 'error' })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error((await response.text()) || `Request failed: ${response.status}`)
+  return response.json()
+}
+export async function saveProjectMemory(
+  base: string,
+  projectKey: string,
+  body: {
+    project_name: string
+    conventions: string
+    decisions: string[]
+    known_issues: string[]
+    project_files: { path: string; content: string }[]
+  },
+): Promise<ProjectMemoryRecord> {
+  return apiAtBaseUrl<ProjectMemoryRecord>(base, `/api/projects/memory/${encodeURIComponent(projectKey)}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+    redirect: 'error',
+  })
+}
 export const API = DEFAULT_API

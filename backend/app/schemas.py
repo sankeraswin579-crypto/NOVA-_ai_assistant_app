@@ -7,6 +7,10 @@ class ProjectFileContext(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     content: str = Field(max_length=10000)
 
+class IndexedFileContext(ProjectFileContext):
+    """Project file slice used for repository indexing, which may be partial."""
+    truncated: bool = False
+
 def validate_project_paths(files: list[ProjectFileContext]) -> None:
     paths = set()
     for file in files:
@@ -59,6 +63,8 @@ class AgentExecutionRequest(BaseModel):
     task: str = Field(min_length=1, max_length=10000)
     project_files: list[ProjectFileContext] = Field(default_factory=list, max_length=8)
     agent_context: str = Field(default="", max_length=20000)
+    project_name: str = Field(default="", max_length=255)
+    project_key: str | None = Field(default=None, max_length=160)
 
     @model_validator(mode="after")
     def validate_project_context(self):
@@ -129,6 +135,45 @@ class NoteOut(BaseModel):
 class DocumentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     content: str = Field(min_length=1, max_length=500000)
+
+class RepositoryIndexRequest(BaseModel):
+    project_name: str = Field(default="", max_length=255)
+    project_files: list[IndexedFileContext] = Field(min_length=1, max_length=400)
+
+    @model_validator(mode="after")
+    def validate_repository_context(self):
+        if sum(len(file.content) for file in self.project_files) > 1200000:
+            raise ValueError("Repository index context cannot exceed 1,200,000 characters.")
+        validate_project_paths(self.project_files)
+        return self
+
+class ProjectMemoryIn(BaseModel):
+    project_name: str = Field(default="", max_length=255)
+    conventions: str = Field(default="", max_length=4000)
+    decisions: list[str] = Field(default_factory=list, max_length=50)
+    known_issues: list[str] = Field(default_factory=list, max_length=50)
+    project_files: list[IndexedFileContext] = Field(default_factory=list, max_length=400)
+
+    @model_validator(mode="after")
+    def validate_memory(self):
+        if any(len(item) > 300 for item in (*self.decisions, *self.known_issues)):
+            raise ValueError("Project memory entries cannot exceed 300 characters each.")
+        if sum(len(file.content) for file in self.project_files) > 1200000:
+            raise ValueError("Repository index context cannot exceed 1,200,000 characters.")
+        validate_project_paths(self.project_files)
+        return self
+
+class ProjectMemoryOut(BaseModel):
+    project_key: str
+    project_name: str
+    architecture_brief: str
+    conventions: str
+    decisions: list[str] = []
+    known_issues: list[str] = []
+    file_count: int
+    index: dict = {}
+    created_at: datetime
+    updated_at: datetime
 
 class WriterRequest(BaseModel):
     action: Literal["generate", "rewrite", "grammar", "summarize", "expand", "tone", "document-qa"]
