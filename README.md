@@ -35,6 +35,20 @@ install.
 - `desktop/`: Electron shell
 - `scripts/`: Windows helper scripts
 
+### Database schema
+Alembic owns the schema; the API runs `ensure_schema()` in its lifespan hook, so a fresh
+database is migrated and an existing one is upgraded before the first request. The current
+head is `0002_project_memory`:
+
+- `0001_initial` captures the tables earlier releases created with `Base.metadata.create_all`.
+- `0002_project_memory` adds the project-memory table used by repository intelligence.
+
+A database Nova does not recognise is refused and left untouched rather than stamped. A
+database from the Phase 1 release, which already had `project_memory` without an
+`alembic_version` row, is validated, stamped at `0001_initial` and upgraded, and the revision
+skips creating a table that already exists. Downgrading to `0001_initial` drops only
+`project_memory`.
+
 ## Requirements
 - Windows 10/11
 - Node.js 20+ (LTS recommended)

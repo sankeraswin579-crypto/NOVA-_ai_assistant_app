@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — unified integration
+
+Baseline: `integration/nova-evolution` @ `688a681` merged with
+`phase1/repository-intelligence` @ `411ab86`.
+
+### Added
+
+- **Repository intelligence.** A deterministic, model-free index of a local project: languages,
+  symbols (`ast` for Python, patterns for TS/JS/Go/Rust/Java/C#/Ruby/PHP), imports resolved to
+  real project files, fan-in hotspots, entry points, framework detection and a bounded
+  architecture brief. Served by `POST /api/projects/intelligence`, which is local-only.
+  (`backend/app/repo_intel.py`)
+- **Project memory.** A per-project record of the architecture brief plus conventions,
+  decisions and known issues, stored in `project_memory` and exposed through
+  `GET/PUT/DELETE /api/projects/memory[/{project_key}]`. Only derived index data and user
+  notes are persisted, never file bodies. (`backend/app/project_memory.py`)
+- **Repository-aware agents.** `/api/agents/execute` accepts `project_key` and passes stored
+  memory plus a fresh index to Architect, QA and Security as untrusted context.
+- **Desktop indexing IPC.** `nova:index-project` collects up to 400 files (8,000 characters
+  each) through the existing redaction path. (`desktop/project-access.cjs`)
+- **Project Explorer panel.** Analyse a repository, inspect the module map, and save project
+  memory. (`frontend/src/ProjectWorkspace.tsx`)
+- **Migration `0002_project_memory`**, plus legacy validation that accepts a Phase 1 database
+  which already contains the table.
+
+### Fixed
+
+- **API tests had no schema.** Removing `Base.metadata.create_all` left the module-level
+  `TestClient` without tables, because the lifespan hook does not run for a client that is not
+  used as a context manager; three tests on `integration/nova-evolution` failed for this
+  reason. A session fixture now calls `ensure_schema()`, so the suite exercises the real
+  migration path. (`backend/tests/conftest.py`)
+
 ## Unreleased — evolution increment 1
 
 Baseline: upstream `sankeraswin579-crypto/NOVA-_ai_assistant_app` @ `8b32ba6`.
