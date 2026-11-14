@@ -276,7 +276,7 @@ def ensure_schema(database_url: str | None = None) -> None:
 
     # Only stamp a verified legacy database.
     if existing_tables and not has_alembic_version:
-        command.stamp(config, "head")
+        command.stamp(config, "0001_initial")
 
     # Apply pending migrations.
     command.upgrade(config, "head")

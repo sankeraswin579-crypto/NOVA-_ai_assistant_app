@@ -40,10 +40,11 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   const base = await getApiBaseUrl()
   return apiAtBaseUrl<T>(base, path, options)
 }
-export async function apiAtBaseUrl<T = any>(base: string, path: string, options: RequestInit = {}): Promise<T> {
+export async function apiAtBaseUrl<T = any>(base: string, path: string, options: RequestInit = {}, timeoutMs = 15000): Promise<T> {
   const headers = new Headers(options.headers || {})
   if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json')
-  const response = await fetch(`${base}${path}`, { ...options, headers })
+  const signal = options.signal ?? AbortSignal.timeout(timeoutMs)
+  const response = await fetch(`${base}${path}`, { ...options, headers, signal })
   if (!response.ok) {
     const message = await response.text()
     throw new Error(message || `Request failed: ${response.status}`)

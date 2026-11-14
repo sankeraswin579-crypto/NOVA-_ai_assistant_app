@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowUp, Bot, Check, ChevronDown, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
-import { api, getApiBaseUrl, isLocalApiBaseUrl, persistApiBaseUrl, streamApi, testApiBaseUrl } from './api'
+import { Activity, ArrowUp, Bot, Check, ChevronDown, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'import { api, getApiBaseUrl, isLocalApiBaseUrl, persistApiBaseUrl, streamApi, testApiBaseUrl } from './api'
 import ProjectWorkspace from './ProjectWorkspace'
 import AgentCommandCenter from './AgentCommandCenter'
 
@@ -12,8 +11,7 @@ type AutoBot = { id: string; name: string; role: string; description: string; co
 type AIProvider = 'ollama' | 'gemini' | 'openai' | 'groq' | 'anthropic'
 type AIMode = 'local-only' | 'local-first' | 'cloud-first'
 type ProviderInfo = { provider: AIProvider; model: string; configured: boolean; local: boolean }
-const defaultBots: AutoBot[] = [
-  { id: 'researcher', name: 'Researcher', role: 'Careful research assistant', description: 'Break down a question, surface key considerations, and distinguish facts from assumptions.', color: 'cyan' },
+const defaultBots: AutoBot[] = [  { id: 'researcher', name: 'Researcher', role: 'Careful research assistant', description: 'Break down a question, surface key considerations, and distinguish facts from assumptions.', color: 'cyan' },
   { id: 'writer', name: 'Writer', role: 'Clear, thoughtful editor', description: 'Draft and refine writing for a specific audience, tone, and purpose.', color: 'violet' },
   { id: 'planner', name: 'Project planner', role: 'Practical project planner', description: 'Turn goals into actionable steps, milestones, dependencies, and risks.', color: 'mint' },
 ]
@@ -23,6 +21,49 @@ const starterPrompts = [
   { icon: '⌘', title: 'Explain a concept', text: 'Explain how Retrieval-Augmented Generation works in simple terms.' },
   { icon: '↗', title: 'Write something', text: 'Help me draft a clear, professional project description.' },
 ]
+
+/** Lightweight markdown-to-JSX renderer for chat messages.
+ *  Handles: fenced code blocks, inline code, **bold**, *italic*, and bare URLs.
+ */
+function renderMarkdown(text: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = []
+  const parts = text.split(/(```[\s\S]*?```)/g)
+  parts.forEach((part, pi) => {
+    if (part.startsWith('```')) {
+      const inner = part.slice(3).replace(/```$/, '')
+      const newlineIdx = inner.indexOf('\n')
+      const lang = newlineIdx > -1 ? inner.slice(0, newlineIdx).trim() : ''
+      const code = newlineIdx > -1 ? inner.slice(newlineIdx + 1) : inner
+      nodes.push(
+        <div key={`cb-${pi}`} className="md-code-block">
+          {lang && <div className="md-code-lang">{lang}</div>}
+          <pre><code>{code}</code></pre>
+        </div>
+      )
+      return
+    }
+    part.split(/(\n)/).forEach((line, li) => {
+      if (line === '\n') { nodes.push(<br key={`br-${pi}-${li}`} />); return }
+      const segments = line.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|https?:\/\/[^\s]+)/g)
+      segments.forEach((seg, si) => {
+        if (!seg) return
+        const key = `${pi}-${li}-${si}`
+        if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+          nodes.push(<code key={key} className="md-inline-code">{seg.slice(1, -1)}</code>)
+        } else if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+          nodes.push(<strong key={key}>{seg.slice(2, -2)}</strong>)
+        } else if (seg.startsWith('*') && seg.endsWith('*') && seg.length > 2) {
+          nodes.push(<em key={key}>{seg.slice(1, -1)}</em>)
+        } else if (/^https?:\/\//.test(seg)) {
+          nodes.push(<a key={key} href={seg} target="_blank" rel="noopener noreferrer" className="md-link">{seg}</a>)
+        } else {
+          nodes.push(<span key={key}>{seg}</span>)
+        }
+      })
+    })
+  })
+  return nodes
+}
 
 export default function App() {
   const [view, setView] = useState<'chat' | 'notes' | 'documents' | 'autobots' | 'project' | 'agents'>('chat')
@@ -101,6 +142,14 @@ export default function App() {
     } catch { setOnline(false) }
   }
   useEffect(() => { void refresh() }, [])
+  // Global Ctrl+K shortcut → new conversation
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); newChat() }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [])
   const filteredNotes = useMemo(() => notes.filter(n => (n.title + ' ' + n.content).toLowerCase().includes(search.toLowerCase())), [notes, search])
   const notify = (text: string) => { setToast(text); window.setTimeout(() => setToast(''), 2400) }
   function changeAIProvider(value: string) {
@@ -182,6 +231,14 @@ export default function App() {
     } catch { notify('Could not open conversation') }
   }
   function newChat() { setConversationId(null); setMessages([]); setInput(''); setView('chat') }
+  async function deleteConversation(id: number) {
+    try {
+      await api(`/api/conversations/${id}`, { method: 'DELETE' })
+      if (conversationId === id) { setConversationId(null); setMessages([]) }
+      await refresh()
+      notify('Conversation deleted')
+    } catch { notify('Could not delete conversation') }
+  }
 
   async function chooseProject() {
     if (!window.novaDesktop?.chooseProject) { notify('Project context is available in the desktop app'); return }
@@ -383,7 +440,7 @@ export default function App() {
       <button className={`nav-item ${view==='autobots'?'active':''}`} onClick={()=>setView('autobots')}><Bot size={17}/> AI Autobots <span className="nav-count">{bots.length}</span></button>
       <div className="history-head"><span>RECENT CONVERSATIONS</span><Search size={13}/></div>
       <div className="history-list">
-        {conversations.map(c=><button key={c.id} className={`history-item ${conversationId===c.id?'selected':''}`} onClick={()=>openConversation(c.id)}><span className="history-dot"/><span>{c.title}</span></button>)}
+        {conversations.map(c=><div key={c.id} className={`history-item ${conversationId===c.id?'selected':''}`}><button className="history-item-btn" onClick={()=>openConversation(c.id)}><span className="history-dot"/><span>{c.title}</span></button><button className="history-del" title="Delete conversation" onClick={e=>{e.stopPropagation();void deleteConversation(c.id)}}><Trash2 size={12}/></button></div>)}
         {!conversations.length && <div className="empty-history">Your conversations will appear here.</div>}
       </div>
       <div className="sidebar-bottom">
@@ -404,7 +461,7 @@ export default function App() {
           <div className="prompt-grid">{starterPrompts.map(p=><button key={p.title} className="prompt-card" onClick={()=>void sendMessage(p.text)}><div className="prompt-icon">{p.icon}</div><strong>{p.title}</strong><span>{p.text}</span><ArrowUp size={15} className="prompt-arrow"/></button>)}</div>
         </div> : <div className="message-feed">
           <div className="feed-heading"><div><div className="eyebrow"><span/> NOVA SESSION</div><h2>Your thinking space</h2></div><button className="subtle-button" onClick={newChat}><Plus size={15}/> New chat</button></div>
-          {messages.map((m,i)=><div className={`message-row ${m.role}`} key={i}><div className="message-avatar">{m.role==='assistant'?<Sparkles size={16}/>:<span>Y</span>}</div><div className="message-body"><div className="message-author">{m.role==='assistant'?'Nova':'You'}</div><div className="message-content">{m.content}</div>{m.role==='assistant'&&<div className="message-actions"><button className="subtle-button" onClick={()=>void copyReply(m.content)}><Copy size={13}/> Copy</button><button className="subtle-button" onClick={()=>void saveReplyAsNote(m.content)}><Save size={13}/> Save to Notes</button></div>}</div></div>)}
+          {messages.map((m,i)=><div className={`message-row ${m.role}`} key={i}><div className="message-avatar">{m.role==='assistant'?<Sparkles size={16}/>:<span>Y</span>}</div><div className="message-body"><div className="message-author">{m.role==='assistant'?'Nova':'You'}</div><div className="message-content">{m.role==='assistant' ? renderMarkdown(m.content) : m.content}</div>{m.role==='assistant'&&<div className="message-actions"><button className="subtle-button" onClick={()=>void copyReply(m.content)}><Copy size={13}/> Copy</button><button className="subtle-button" onClick={()=>void saveReplyAsNote(m.content)}><Save size={13}/> Save to Notes</button></div>}</div></div>)}
           {busy && <div className="message-row assistant"><div className="message-avatar"><Sparkles size={16}/></div><div className="typing"><i/><i/><i/> Streaming response from {activeAI || 'selected provider'}</div></div>}
           <div className="feed-bottom"/>
         </div>}

@@ -5,11 +5,18 @@ const crypto = require('crypto')
 const extensions = new Set([
   '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.html', '.java',
   '.ini', '.js', '.jsx', '.json', '.md', '.mod', '.mjs', '.py', '.rs', '.sh', '.sql', '.toml',
-  '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml'
+  '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml',
+  '.cjs', '.mts', '.cts', '.svelte', '.astro', '.graphql', '.gql', '.prisma', '.proto',
+  '.swift', '.kt', '.kts', '.rb', '.php', '.dart', '.scala', '.zig', '.lua',
+  '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.less', '.scss', '.sass', '.svg', '.dockerfile'
+])
+const allowedExactFilenames = new Set([
+  'dockerfile', 'makefile', 'rakefile', 'gemfile', 'procfile', 'license'
 ])
 const ignoredDirectories = new Set([
-  '.git', '.hg', '.svn', '.venv', 'build', 'coverage', 'dist', 'node_modules',
-  'out', 'target', 'vendor', '__pycache__'
+  '.git', '.hg', '.svn', '.venv', 'venv', 'env', 'build', 'coverage', 'dist', 'node_modules',
+  'out', 'target', 'vendor', '__pycache__', '.pytest_cache', '.cache', '.next', '.nuxt',
+  '.turbo', '.idea', '.vscode', '.gradle', '.cargo', 'bin', 'obj', '.codex-build', '.codex-finalizer'
 ])
 const sensitiveName = /(secret|credential|token|password|private[._ -]?key|\.pem$|\.p12$|\.pfx$)/i
 const sensitiveValuePatterns = [
@@ -48,7 +55,7 @@ function isAllowedFile(relativePath) {
     !filename.startsWith('.env') &&
     !sensitiveName.test(filename) &&
     !/(^|[-.])(lock|lockfile)([-.]|$)/i.test(filename) &&
-    extensions.has(path.extname(filename))
+    (extensions.has(path.extname(filename)) || allowedExactFilenames.has(filename))
   )
 }
 
@@ -115,7 +122,8 @@ async function scanProject(root) {
     }
   }
   await collect(root, 0)
-  return { name: path.basename(root), files }
+  const intelligence = detectLanguagesAndFrameworks(root, files)
+  return { name: path.basename(root), files, intelligence }
 }
 
 async function readProjectFiles(root, paths, { maxFiles = 8, maxCharacters = 40000 } = {}) {
@@ -340,10 +348,461 @@ function testEnvironment(environment) {
   ))
 }
 
+const languageMap = {
+  '.ts': 'TypeScript',
+  '.tsx': 'TypeScript (React)',
+  '.js': 'JavaScript',
+  '.jsx': 'JavaScript (React)',
+  '.mjs': 'JavaScript',
+  '.cjs': 'JavaScript',
+  '.mts': 'TypeScript',
+  '.cts': 'TypeScript',
+  '.py': 'Python',
+  '.rs': 'Rust',
+  '.go': 'Go',
+  '.java': 'Java',
+  '.cs': 'C#',
+  '.c': 'C',
+  '.cc': 'C++',
+  '.cpp': 'C++',
+  '.h': 'C/C++ Header',
+  '.hpp': 'C++ Header',
+  '.html': 'HTML',
+  '.css': 'CSS',
+  '.scss': 'SCSS',
+  '.sass': 'Sass',
+  '.less': 'LESS',
+  '.json': 'JSON',
+  '.toml': 'TOML',
+  '.yaml': 'YAML',
+  '.yml': 'YAML',
+  '.xml': 'XML',
+  '.sql': 'SQL',
+  '.sh': 'Shell',
+  '.bash': 'Bash',
+  '.zsh': 'Zsh',
+  '.ps1': 'PowerShell',
+  '.md': 'Markdown',
+  '.vue': 'Vue',
+  '.svelte': 'Svelte',
+  '.astro': 'Astro',
+  '.proto': 'Protocol Buffers',
+  '.graphql': 'GraphQL',
+  '.gql': 'GraphQL',
+  '.prisma': 'Prisma',
+  '.rb': 'Ruby',
+  '.php': 'PHP',
+  '.dart': 'Dart',
+  '.swift': 'Swift',
+  '.kt': 'Kotlin',
+  '.kts': 'Kotlin Script',
+  '.scala': 'Scala',
+  '.zig': 'Zig',
+  '.lua': 'Lua',
+  '.dockerfile': 'Dockerfile',
+}
+
+function detectLanguagesAndFrameworks(root, files) {
+  const languageCounts = new Map()
+  let totalClassified = 0
+
+  for (const file of files) {
+    const ext = path.posix.extname(file).toLowerCase()
+    const base = path.posix.basename(file).toLowerCase()
+    let lang = languageMap[ext]
+    if (!lang) {
+      if (base === 'dockerfile') lang = 'Dockerfile'
+      else if (base === 'makefile') lang = 'Makefile'
+    }
+    if (lang) {
+      languageCounts.set(lang, (languageCounts.get(lang) || 0) + 1)
+      totalClassified += 1
+    }
+  }
+
+  const languages = [...languageCounts.entries()]
+    .map(([language, fileCount]) => ({
+      language,
+      fileCount,
+      percentage: totalClassified > 0 ? Math.round((fileCount / totalClassified) * 1000) / 10 : 0,
+    }))
+    .sort((a, b) => b.fileCount - a.fileCount)
+
+  const primaryLanguage = languages[0]?.language || 'Unknown'
+
+  const frameworks = []
+
+  function tryRead(relPath) {
+    try {
+      const full = path.join(root, relPath)
+      if (fs.existsSync(full)) {
+        return fs.readFileSync(full, 'utf8')
+      }
+    } catch {}
+    return null
+  }
+
+  // 1. Node.js manifests
+  const packageJsonCandidates = ['package.json', 'frontend/package.json', 'desktop/package.json', 'app/package.json']
+  for (const pkgRel of packageJsonCandidates) {
+    const raw = tryRead(pkgRel)
+    if (raw) {
+      try {
+        const pkg = JSON.parse(raw)
+        const allDeps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
+        const check = (pkgName, fwName, category) => {
+          if (allDeps[pkgName] && !frameworks.some(f => f.name === fwName)) {
+            frameworks.push({ name: fwName, version: allDeps[pkgName], category })
+          }
+        }
+        check('react', 'React', 'frontend')
+        check('next', 'Next.js', 'frontend')
+        check('vue', 'Vue', 'frontend')
+        check('@angular/core', 'Angular', 'frontend')
+        check('svelte', 'Svelte', 'frontend')
+        check('vite', 'Vite', 'tooling')
+        check('electron', 'Electron', 'desktop')
+        check('express', 'Express', 'backend')
+        check('@nestjs/core', 'NestJS', 'backend')
+        check('fastify', 'Fastify', 'backend')
+        check('tailwindcss', 'Tailwind CSS', 'frontend')
+        check('typescript', 'TypeScript', 'tooling')
+        check('jest', 'Jest', 'testing')
+        check('vitest', 'Vitest', 'testing')
+        check('redux', 'Redux', 'frontend')
+        check('zustand', 'Zustand', 'frontend')
+        check('prisma', 'Prisma', 'database')
+        check('@prisma/client', 'Prisma', 'database')
+      } catch {}
+    }
+  }
+
+  // 2. Python manifests
+  const pythonReqCandidates = ['requirements.txt', 'backend/requirements.txt', 'pyproject.toml', 'backend/pyproject.toml', 'Pipfile', 'setup.py']
+  for (const pyRel of pythonReqCandidates) {
+    const raw = tryRead(pyRel)
+    if (raw) {
+      const lower = raw.toLowerCase()
+      const checkPy = (term, fwName, category) => {
+        if (new RegExp(`(?:^|[\\s,=<>~])${term}(?:$|[\\s,=<>~])`, 'm').test(lower)) {
+          if (!frameworks.some(f => f.name === fwName)) {
+            frameworks.push({ name: fwName, category })
+          }
+        }
+      }
+      checkPy('fastapi', 'FastAPI', 'backend')
+      checkPy('django', 'Django', 'backend')
+      checkPy('flask', 'Flask', 'backend')
+      checkPy('sqlalchemy', 'SQLAlchemy', 'database')
+      checkPy('pydantic', 'Pydantic', 'tooling')
+      checkPy('alembic', 'Alembic', 'database')
+      checkPy('pytest', 'pytest', 'testing')
+      checkPy('uvicorn', 'Uvicorn', 'backend')
+      checkPy('celery', 'Celery', 'backend')
+      checkPy('torch', 'PyTorch', 'ai/ml')
+      checkPy('tensorflow', 'TensorFlow', 'ai/ml')
+    }
+  }
+
+  // 3. Rust manifests
+  const cargoCandidates = ['Cargo.toml', 'src-tauri/Cargo.toml']
+  for (const cargoRel of cargoCandidates) {
+    const raw = tryRead(cargoRel)
+    if (raw) {
+      const lower = raw.toLowerCase()
+      if (lower.includes('tokio')) frameworks.push({ name: 'Tokio', category: 'backend' })
+      if (lower.includes('axum')) frameworks.push({ name: 'Axum', category: 'backend' })
+      if (lower.includes('actix-web')) frameworks.push({ name: 'Actix Web', category: 'backend' })
+      if (lower.includes('tauri')) frameworks.push({ name: 'Tauri', category: 'desktop' })
+      if (lower.includes('serde')) frameworks.push({ name: 'Serde', category: 'tooling' })
+    }
+  }
+
+  // 4. Go manifest
+  const goMod = tryRead('go.mod')
+  if (goMod) {
+    const lower = goMod.toLowerCase()
+    if (lower.includes('github.com/gin-gonic/gin')) frameworks.push({ name: 'Gin', category: 'backend' })
+    if (lower.includes('github.com/gofiber/fiber')) frameworks.push({ name: 'Fiber', category: 'backend' })
+    if (lower.includes('github.com/labstack/echo')) frameworks.push({ name: 'Echo', category: 'backend' })
+    if (lower.includes('gorm.io/gorm')) frameworks.push({ name: 'GORM', category: 'database' })
+  }
+
+  // Entry point identification
+  const candidateEntryPoints = [
+    'src/main.tsx', 'src/main.ts', 'src/index.tsx', 'src/index.ts', 'src/App.tsx', 'index.html',
+    'frontend/src/main.tsx', 'frontend/src/App.tsx',
+    'backend/app/main.py', 'app/main.py', 'main.py', 'app.py', 'server.py', 'backend/launcher.py',
+    'desktop/main.cjs', 'main.cjs', 'main.js', 'index.js',
+    'src/main.rs', 'src/lib.rs', 'main.go', 'cmd/main.go'
+  ]
+  const filesSet = new Set(files.map(f => f.replace(/\\/g, '/')))
+  const entryPoints = candidateEntryPoints.filter(entry => filesSet.has(entry))
+
+  // Top directories
+  const topDirs = [...new Set(
+    files
+      .filter(f => f.includes('/'))
+      .map(f => f.split('/')[0])
+  )].sort()
+
+  return {
+    languages,
+    primaryLanguage,
+    frameworks,
+    entryPoints,
+    topDirectories: topDirs,
+    totalFiles: files.length,
+  }
+}
+
+async function analyzeSourceFile(root, relativePath) {
+  const { absolutePath, relativePath: safePath } = await assertRegularProjectFile(root, relativePath)
+  const raw = await fs.promises.readFile(absolutePath, 'utf8')
+  const sanitized = sanitizeContent(raw)
+  const content = sanitized.content
+  const lines = content.split(/\r?\n/)
+  const ext = path.posix.extname(safePath).toLowerCase()
+  const language = languageMap[ext] || 'Text'
+
+  let blankLines = 0
+  let commentLines = 0
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      blankLines += 1
+    } else if (
+      trimmed.startsWith('//') ||
+      trimmed.startsWith('#') ||
+      trimmed.startsWith('/*') ||
+      trimmed.startsWith('*') ||
+      trimmed.startsWith('<!--')
+    ) {
+      commentLines += 1
+    }
+  }
+  const totalLines = lines.length
+  const codeLines = Math.max(0, totalLines - blankLines - commentLines)
+  const characterCount = content.length
+  const estimatedTokens = Math.ceil(characterCount / 4)
+
+  const symbols = {
+    imports: [],
+    classes: [],
+    functions: [],
+    types: [],
+    exports: [],
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1
+    const line = lines[i]
+
+    // Imports
+    const jsImportMatch = line.match(/(?:import\s+(?:(?:\*\s+as\s+\w+)|(?:\{[^}]+\})|(?:[A-Za-z0-9_$,\s]+))\s+from\s+['"]([^'"]+)['"])|(?:(?:const|let|var)\s+.*?=\s*require\(['"]([^'"]+)['"]\))/)
+    if (jsImportMatch) {
+      symbols.imports.push({ module: jsImportMatch[1] || jsImportMatch[2], line: lineNum })
+    }
+    const pyImportMatch = line.match(/^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import\s+([^#]+)|import\s+([^#]+))/)
+    if (pyImportMatch) {
+      symbols.imports.push({ module: pyImportMatch[1] || pyImportMatch[3]?.trim(), line: lineNum })
+    }
+
+    // Classes
+    const classMatch = line.match(/^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z0-9_$]+)/) ||
+                       line.match(/^\s*class\s+([A-Za-z0-9_]+)(?:\(([^)]*)\))?:/) ||
+                       line.match(/^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z0-9_]+)/)
+    if (classMatch) {
+      symbols.classes.push({ name: classMatch[1], line: lineNum })
+    }
+
+    // Functions
+    const fnMatch = line.match(/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/) ||
+                    line.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>/) ||
+                    line.match(/^\s*(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/) ||
+                    line.match(/^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(/) ||
+                    line.match(/^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z0-9_]+)\s*\(/)
+    if (fnMatch) {
+      symbols.functions.push({ name: fnMatch[1], line: lineNum })
+    }
+
+    // TS Types / Interfaces
+    const typeMatch = line.match(/^\s*(?:export\s+)?interface\s+([A-Za-z0-9_$]+)/)
+    if (typeMatch) {
+      symbols.types.push({ name: typeMatch[1], kind: 'interface', line: lineNum })
+    }
+    const typeAliasMatch = line.match(/^\s*(?:export\s+)?type\s+([A-Za-z0-9_$]+)\s*=/)
+    if (typeAliasMatch) {
+      symbols.types.push({ name: typeAliasMatch[1], kind: 'type', line: lineNum })
+    }
+
+    // Exports
+    const exportMatch = line.match(/^\s*export\s+(?:default\s+)?(?:async\s+)?(?:const|function|class|type|interface|let|var)\s+([A-Za-z0-9_$]+)/)
+    if (exportMatch) {
+      symbols.exports.push({ name: exportMatch[1], line: lineNum })
+    }
+  }
+
+  return {
+    path: safePath.split(path.sep).join('/'),
+    language,
+    metrics: {
+      totalLines,
+      codeLines,
+      commentLines,
+      blankLines,
+      characterCount,
+      estimatedTokens,
+    },
+    symbols,
+    containsSensitiveData: sanitized.containsSensitiveData,
+  }
+}
+
+async function searchWorkspace(root, files, { query, isRegex = false, matchCase = false, filePattern = '', maxResults = 100 } = {}) {
+  if (typeof query !== 'string' || !query.trim()) {
+    return { query: query || '', totalMatches: 0, results: [] }
+  }
+
+  let regex
+  try {
+    if (isRegex) {
+      regex = new RegExp(query, matchCase ? 'g' : 'gi')
+    } else {
+      const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      regex = new RegExp(escaped, matchCase ? 'g' : 'gi')
+    }
+  } catch (err) {
+    throw new Error(`Invalid regular expression: ${err.message}`)
+  }
+
+  let patternMatcher = null
+  if (filePattern && typeof filePattern === 'string' && filePattern.trim()) {
+    const rawPattern = filePattern.trim()
+    patternMatcher = (p) => p.toLowerCase().includes(rawPattern.toLowerCase())
+  }
+
+  const results = []
+  for (const relativePath of files.slice(0, 1000)) {
+    if (!isAllowedFile(relativePath)) continue
+    if (patternMatcher && !patternMatcher(relativePath)) continue
+
+    try {
+      const { absolutePath } = await assertRegularProjectFile(root, relativePath)
+      const raw = await fs.promises.readFile(absolutePath, 'utf8')
+      const { content } = sanitizeContent(raw)
+      const lines = content.split(/\r?\n/)
+
+      for (let i = 0; i < lines.length; i++) {
+        const lineText = lines[i]
+        regex.lastIndex = 0
+        let match
+        while ((match = regex.exec(lineText)) !== null) {
+          const col = match.index + 1
+          const startLine = Math.max(0, i - 1)
+          const endLine = Math.min(lines.length - 1, i + 1)
+          const snippet = lines.slice(startLine, endLine + 1).join('\n')
+
+          results.push({
+            path: relativePath.split(path.sep).join('/'),
+            line: i + 1,
+            column: col,
+            lineContent: lineText.trim(),
+            snippet,
+            matchLength: match[0].length,
+          })
+
+          if (results.length >= maxResults) break
+          if (!regex.global) break
+        }
+        if (results.length >= maxResults) break
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err
+    }
+    if (results.length >= maxResults) break
+  }
+
+  return {
+    query,
+    totalMatches: results.length,
+    results,
+  }
+}
+
+function generateArchitectureSummary(root, workspaceIntel) {
+  const projectName = path.basename(root)
+  const intel = workspaceIntel || detectLanguagesAndFrameworks(root, [])
+
+  const langTable = intel.languages && intel.languages.length
+    ? intel.languages.map(l => `| ${l.language} | ${l.fileCount} | ${l.percentage}% |`).join('\n')
+    : '| None detected | 0 | 0% |'
+
+  const frameworksList = intel.frameworks && intel.frameworks.length
+    ? intel.frameworks.map(f => `- **${f.name}** (${f.category})${f.version ? ` \`${f.version}\`` : ''}`).join('\n')
+    : '- None detected'
+
+  const entryPointsList = intel.entryPoints && intel.entryPoints.length
+    ? intel.entryPoints.map(e => `- \`${e}\``).join('\n')
+    : '- No standard entry points detected'
+
+  const topDirsList = intel.topDirectories && intel.topDirectories.length
+    ? intel.topDirectories.map(d => `- \`${d}/\``).join('\n')
+    : '- Flat directory structure'
+
+  return `# Architecture Summary: ${projectName}
+
+## 1. Project Overview
+- **Name:** ${projectName}
+- **Root Path:** \`${root}\`
+- **Total Indexed Files:** ${intel.totalFiles || 0}
+- **Primary Language:** ${intel.primaryLanguage || 'Unknown'}
+
+## 2. Technology Stack
+### Languages
+| Language | File Count | Share |
+| :--- | :--- | :--- |
+${langTable}
+
+### Detected Frameworks & Libraries
+${frameworksList}
+
+## 3. Structural Breakdown
+### Core Directories
+${topDirsList}
+
+### Key Entry Points
+${entryPointsList}
+
+## 4. Verification & Testing Infrastructure
+- Automated test runners and commands are detected dynamically via configuration manifests.
+
+## 5. Security & Boundary Guardrails
+- **Excluded Directories:** \`node_modules\`, \`.git\`, \`.venv\`, \`build\`, \`dist\`, \`target\`, \`__pycache__\`, and caches.
+- **Sensitive File Policy:** \`.env*\`, private keys (\`*.pem\`, \`*.key\`), and credentials are automatically excluded and redacted.
+- **Filesystem Isolation:** All reads and writes are restricted strictly to the workspace root with symlink protection.
+`
+}
+
+async function getWorkspaceIntelligence(root, files) {
+  const intel = detectLanguagesAndFrameworks(root, files)
+  const summary = generateArchitectureSummary(root, intel)
+  const testCommands = detectTestCommands(root, files)
+  return {
+    ...intel,
+    testCommands,
+    summary,
+  }
+}
+
 module.exports = {
+  analyzeSourceFile,
   applyApprovedChange,
   approvedTestCommand,
+  detectLanguagesAndFrameworks,
   detectTestCommands,
+  generateArchitectureSummary,
+  getWorkspaceIntelligence,
   isAllowedFile,
   readProjectFiles,
   relatedProjectPaths,
@@ -351,6 +810,7 @@ module.exports = {
   scanProject,
   sanitizeContent,
   searchProjectFiles,
+  searchWorkspace,
   testEnvironment,
   validateProposedChange,
   retrieveRelevantFiles,

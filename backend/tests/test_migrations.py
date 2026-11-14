@@ -28,9 +28,10 @@ def test_creates_the_full_schema_on_an_empty_database(tmp_path):
 
     assert {
         "conversations", "messages", "notes", "documents",
-        "document_chunks", "agent_runs", "alembic_version",
+        "document_chunks", "agent_runs", "coding_tasks",
+        "coding_task_events", "checkpoints", "alembic_version",
     } <= _tables(database_path)
-    assert _revision(database_path) == "0001_initial"
+    assert _revision(database_path) == "0002_coding_tasks"
 
     inspector = inspect(create_engine(f"sqlite:///{database_path}"))
     assert "document_id" in {column["name"] for column in inspector.get_columns("document_chunks")}
@@ -43,7 +44,9 @@ def test_upgrades_a_legacy_create_all_database_without_losing_data(tmp_path):
 
     # A database written by an earlier release: tables from create_all, no alembic_version.
     legacy_engine = create_engine(legacy_url)
-    Base.metadata.create_all(bind=legacy_engine)
+    legacy_table_names = ("conversations", "messages", "notes", "documents", "document_chunks", "agent_runs")
+    legacy_tables = [Base.metadata.tables[name] for name in legacy_table_names if name in Base.metadata.tables]
+    Base.metadata.create_all(bind=legacy_engine, tables=legacy_tables)
     with legacy_engine.begin() as connection:
         connection.exec_driver_sql(
             "insert into notes (id, title, content, created_at, updated_at) "
@@ -61,7 +64,7 @@ def test_upgrades_a_legacy_create_all_database_without_losing_data(tmp_path):
 
     ensure_schema(legacy_url)
 
-    assert _revision(database_path) == "0001_initial"
+    assert _revision(database_path) == "0002_coding_tasks"
     connection = sqlite3.connect(database_path)
     try:
         assert connection.execute("select title, content from notes").fetchall() == [
@@ -77,4 +80,4 @@ def test_ensure_schema_is_idempotent(tmp_path):
     url = f"sqlite:///{database_path}"
     ensure_schema(url)
     ensure_schema(url)
-    assert _revision(database_path) == "0001_initial"
+    assert _revision(database_path) == "0002_coding_tasks"

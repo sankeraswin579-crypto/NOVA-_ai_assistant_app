@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from pathlib import PurePosixPath
 from pydantic import BaseModel, Field, model_validator
 
@@ -129,6 +129,90 @@ class NoteOut(BaseModel):
 class DocumentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     content: str = Field(min_length=1, max_length=500000)
+
+class WorkspaceLanguage(BaseModel):
+    language: str
+    file_count: int
+    percentage: float
+
+class WorkspaceFramework(BaseModel):
+    name: str
+    version: str | None = None
+    category: str
+
+class WorkspaceArchitectureSummaryRequest(BaseModel):
+    project_name: str = Field(min_length=1, max_length=255)
+    languages: list[WorkspaceLanguage] = Field(default_factory=list)
+    frameworks: list[WorkspaceFramework] = Field(default_factory=list)
+    entry_points: list[str] = Field(default_factory=list, max_length=20)
+    top_directories: list[str] = Field(default_factory=list, max_length=50)
+    total_files: int = Field(default=0, ge=0)
+
+class WorkspaceArchitectureSummaryOut(BaseModel):
+    summary: str
+    model: str
+
+class CodingTaskCreate(BaseModel):
+    task: str = Field(min_length=1, max_length=10000)
+    project_name: str = Field(default="", max_length=255)
+    workspace_path: str = Field(min_length=1, max_length=2000)
+
+class CodingTaskPlanRequest(BaseModel):
+    workspace_summary: str = Field(default="", max_length=20000)
+    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=160)
+
+class CodingTaskStepRequest(BaseModel):
+    max_iterations: int = Field(default=10, ge=1, le=30)
+    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=160)
+
+class CodingTaskApprovalRequest(BaseModel):
+    approved_paths: list[str] | None = None
+
+class CodingTaskRollbackRequest(BaseModel):
+    checkpoint_id: str | None = None
+    force: bool = False
+
+class CodingTaskEventOut(BaseModel):
+    id: int
+    task_id: int
+    iteration: int
+    agent_role: str
+    event_type: str
+    tool_name: str | None = None
+    tool_input: str | None = None
+    tool_output: str | None = None
+    message: str
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+class CheckpointOut(BaseModel):
+    id: str
+    task_id: int
+    project_name: str
+    proposal_set_id: str
+    files_manifest: list[dict[str, Any]]
+    status: str
+    created_at: datetime
+
+class CodingTaskOut(BaseModel):
+    id: int
+    task: str
+    project_name: str
+    workspace_path: str
+    status: str
+    plan: list[dict[str, Any]]
+    proposals: list[dict[str, Any]]
+    proposal_set_id: str | None = None
+    summary: str | None = None
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    events: list[CodingTaskEventOut] = []
+    checkpoints: list[CheckpointOut] = []
 
 class WriterRequest(BaseModel):
     action: Literal["generate", "rewrite", "grammar", "summarize", "expand", "tone", "document-qa"]

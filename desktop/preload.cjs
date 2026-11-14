@@ -13,4 +13,8 @@ contextBridge.exposeInMainWorld('novaDesktop', {
   listProjectTests: (projectId) => ipcRenderer.invoke('nova:list-project-tests', projectId),
   runProjectTest: (projectId, commandId, approved) => ipcRenderer.invoke('nova:run-project-test', projectId, commandId, approved),
   sanitizeProjectText: (projectId, text) => ipcRenderer.invoke('nova:sanitize-project-text', projectId, text),
+  getWorkspaceIntelligence: (projectId) => ipcRenderer.invoke('nova:get-workspace-intelligence', projectId),
+  analyzeSourceFile: (projectId, path) => ipcRenderer.invoke('nova:analyze-source-file', projectId, path),
+  searchWorkspace: (projectId, options) => ipcRenderer.invoke('nova:search-workspace', projectId, options),
+  generateArchitectureSummary: (projectId) => ipcRenderer.invoke('nova:generate-architecture-summary', projectId),
 })

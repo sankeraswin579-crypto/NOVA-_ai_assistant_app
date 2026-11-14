@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check tag matches desktop/package.json
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $pkg = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($tag -ne "v$pkg") {
+            throw "Tag $tag does not match desktop/package.json version $pkg"
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build backend executable
+        shell: pwsh
+        run: ./scripts/build-backend.ps1
+
+      - name: Run backend tests
+        shell: pwsh
+        run: .venv\Scripts\python.exe -m pytest -q
+        working-directory: backend
+
+      - name: Install frontend and desktop dependencies
+        shell: pwsh
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix desktop
+
+      - name: Run desktop tests
+        shell: pwsh
+        run: npm test --prefix desktop
+
+      - name: Build installer
+        shell: pwsh
+        run: ./scripts/build-desktop.ps1
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-installer
+          path: desktop/release/Nova-AI-Desktop-Setup-*.exe
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop/release/Nova-AI-Desktop-Setup-*.exe
+          generate_release_notes: true
