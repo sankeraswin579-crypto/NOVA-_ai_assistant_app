@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import ipaddress
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,13 +10,17 @@ from sqlalchemy import desc
 import json
 from .config import settings
 from .database import SessionLocal, ensure_schema, get_db
-from .models import AgentRun, Conversation, Message, Note, Document, ProjectMemory
+from .models import AgentRun, Conversation, Message, Note, Document, ProjectMemory, CodingTask, CodingTaskEvent, CodingCheckpoint
 from .schemas import (
     AgentExecutionRequest, AgentRunCreate, AgentRunEventCreate, AgentRunOut,
     AgentRunStatusUpdate, ChatRequest, ConversationOut, NoteIn, NoteOut,
     DocumentIn, ProjectMemoryIn, ProjectMemoryOut, ProjectProposalOut, ProjectProposalRequest,
-    ProjectTestExplanationRequest, RepositoryIndexRequest, WriterRequest,
+    ProjectTestExplanationRequest, RepositoryIndexRequest,
+    WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
+    CodingTaskCreate, CodingTaskPlanRequest, CodingTaskStepRequest, CodingTaskApprovalRequest,
+    CodingTaskRollbackRequest, CodingTaskOut, CodingTaskEventOut, CheckpointOut,
 )
+from .agents.orchestrator import CodingAgentOrchestrator
 from .assistant import (
     _contains_sensitive_project_value, generate_agent_response,
     generate_project_proposal, generate_reply,
@@ -35,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Nova AI API",
-    version="1.0.0",
+    version="1.1.0",
     description="Local-first assistant API",
     lifespan=lifespan,
 )
@@ -69,6 +73,62 @@ def serialize_agent_run(run: AgentRun) -> dict:
         "events": json.loads(run.events),
         "created_at": run.created_at,
         "updated_at": run.updated_at,
+    }
+
+def serialize_coding_task(task: CodingTask) -> dict:
+    plan_data = json.loads(task.plan) if task.plan else []
+    proposals_data = json.loads(task.proposals) if task.proposals else {}
+    if isinstance(proposals_data, dict):
+        proposals_list = list(proposals_data.values())
+    elif isinstance(proposals_data, list):
+        proposals_list = proposals_data
+    else:
+        proposals_list = []
+
+    events_list = [
+        {
+            "id": ev.id,
+            "task_id": ev.task_id,
+            "iteration": ev.iteration,
+            "agent_role": ev.agent_role,
+            "event_type": ev.event_type,
+            "tool_name": ev.tool_name,
+            "tool_input": ev.tool_input,
+            "tool_output": ev.tool_output,
+            "message": ev.message,
+            "created_at": ev.created_at,
+        }
+        for ev in (task.events or [])
+    ]
+
+    checkpoints_list = [
+        {
+            "id": cp.id,
+            "task_id": cp.task_id,
+            "project_name": cp.project_name,
+            "proposal_set_id": cp.proposal_set_id,
+            "files_manifest": json.loads(cp.files_manifest) if cp.files_manifest else [],
+            "status": cp.status,
+            "created_at": cp.created_at,
+        }
+        for cp in (task.checkpoints or [])
+    ]
+
+    return {
+        "id": task.id,
+        "task": task.task,
+        "project_name": task.project_name,
+        "workspace_path": task.workspace_path,
+        "status": task.status,
+        "plan": plan_data,
+        "proposals": proposals_list,
+        "proposal_set_id": task.proposal_set_id,
+        "summary": task.summary,
+        "error_message": task.error_message,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "events": events_list,
+        "checkpoints": checkpoints_list,
     }
 
 app.add_middleware(
@@ -402,10 +462,10 @@ def append_agent_run_event(
         raise HTTPException(413, "Agent run log limit reached.")
     events.append({
         **payload.model_dump(),
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
     })
     run.events = json.dumps(events)
-    run.updated_at = datetime.utcnow()
+    run.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
     db.refresh(run)
     return serialize_agent_run(run)
@@ -424,7 +484,7 @@ def update_agent_run(
     if run.status != "running":
         raise HTTPException(409, "This agent run is already finished.")
     run.status = payload.status
-    run.updated_at = datetime.utcnow()
+    run.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
     db.refresh(run)
     return serialize_agent_run(run)
@@ -531,6 +591,46 @@ def delete_project_memory(project_key: str, request: Request, db: Session = Depe
     db.delete(memory)
     db.commit()
     return {"deleted": True, "project_key": memory.project_key}
+
+@app.post("/api/projects/architecture-summary", response_model=WorkspaceArchitectureSummaryOut)
+async def summarize_workspace_architecture(
+    payload: WorkspaceArchitectureSummaryRequest,
+    request: Request,
+):
+    if not settings.local_project_tools or not is_local_project_request(request):
+        raise HTTPException(403, "Workspace intelligence tools are disabled for this API.")
+
+    lang_desc = ", ".join(f"{l.language} ({l.percentage:.1f}%)" for l in payload.languages) or "Undetected"
+    fw_desc = ", ".join(f"{f.name} ({f.category})" for f in payload.frameworks) or "None detected"
+    entry_desc = ", ".join(payload.entry_points) or "None detected"
+    dir_desc = ", ".join(payload.top_directories) or "None detected"
+
+    prompt = (
+        f"Generate a concise, professional architecture summary for project '{payload.project_name}'.\n"
+        f"- Total Scanned Files: {payload.total_files}\n"
+        f"- Languages: {lang_desc}\n"
+        f"- Frameworks: {fw_desc}\n"
+        f"- Entry Points: {entry_desc}\n"
+        f"- Core Directories: {dir_desc}\n\n"
+        "Provide architectural observations, component roles, and recommended development guidelines."
+    )
+
+    try:
+        reply, model = await generate_reply(prompt, [])
+        return {"summary": reply, "model": model}
+    except Exception:
+        # Fallback to high-quality deterministic summary if local LLM is offline or not configured
+        fallback_summary = (
+            f"# Architecture Summary: {payload.project_name}\n\n"
+            f"- **Total Indexed Files:** {payload.total_files}\n"
+            f"- **Primary Stack:** {lang_desc}\n"
+            f"- **Frameworks:** {fw_desc}\n"
+            f"- **Entry Points:** {entry_desc}\n"
+            f"- **Structure:** {dir_desc}\n\n"
+            "## Architecture Highlights\n"
+            "This project operates with a decoupled multi-tier architecture adhering to local-first privacy boundaries."
+        )
+        return {"summary": fallback_summary, "model": "local:deterministic"}
 
 @app.get("/api/notes", response_model=list[NoteOut])
 def list_notes(db: Session = Depends(get_db)):

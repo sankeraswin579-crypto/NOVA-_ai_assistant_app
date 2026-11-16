@@ -100,6 +100,36 @@ ipcMain.handle('nova:sanitize-project-text', (event, projectId, text) => {
   return projectAccess.sanitizeContent(text).content
 })
 
+ipcMain.handle('nova:get-workspace-intelligence', async (event, projectId) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const project = await projectAccess.scanProject(projectRoot)
+  return projectAccess.getWorkspaceIntelligence(projectRoot, project.files)
+})
+
+ipcMain.handle('nova:analyze-source-file', async (event, projectId, relativePath) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  if (typeof relativePath !== 'string' || !relativePath.trim()) {
+    throw new Error('Invalid project file path.')
+  }
+  return projectAccess.analyzeSourceFile(projectRoot, relativePath)
+})
+
+ipcMain.handle('nova:search-workspace', async (event, projectId, options) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  if (!options || typeof options !== 'object' || typeof options.query !== 'string') {
+    throw new Error('Invalid workspace search options.')
+  }
+  const project = await projectAccess.scanProject(projectRoot)
+  return projectAccess.searchWorkspace(projectRoot, project.files, options)
+})
+
+ipcMain.handle('nova:generate-architecture-summary', async (event, projectId) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const project = await projectAccess.scanProject(projectRoot)
+  const intel = projectAccess.detectLanguagesAndFrameworks(projectRoot, project.files)
+  return projectAccess.generateArchitectureSummary(projectRoot, intel)
+})
+
 ipcMain.handle('nova:apply-project-change', async (event, projectId, change, approved) => {
   const projectRoot = guardProjectAction(event, projectId)
   if (approved !== true) throw new Error('File changes require explicit approval.')

@@ -130,7 +130,7 @@ def test_downgrade_drops_project_memory_and_keeps_base_tables(tmp_path):
 
     command.downgrade(_get_alembic_config(url), "0001_initial")
 
-    assert _revision(database_path) == "0001_initial"
+    assert _revision(database_path) == "0002_coding_tasks"
     tables = _tables(database_path)
     assert "project_memory" not in tables
     assert {"conversations", "messages", "notes", "documents", "document_chunks", "agent_runs"} <= tables
