@@ -21,6 +21,7 @@ from .schemas import (
     CodingTaskRollbackRequest, CodingTaskOut, CodingTaskEventOut, CheckpointOut,
 )
 from .agents.orchestrator import CodingAgentOrchestrator
+from .workspace.checkpoint_manager import StaleFileError, RollbackError
 from .assistant import (
     _contains_sensitive_project_value, generate_agent_response,
     generate_project_proposal, generate_reply,
@@ -711,3 +712,146 @@ async def upload_document(file: UploadFile = File(...), db: Session = Depends(ge
     except DocumentIngestionError as error:
         raise HTTPException(422, str(error)) from error
     return await _store_document(file.filename or "document.txt", content, db)
+
+
+# ─── Autonomous Coding Tasks ────────────────────────────────────────────────
+
+@app.post("/api/coding-tasks", response_model=dict)
+def create_coding_task(payload: CodingTaskCreate, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    if _contains_sensitive_project_value(payload.task):
+        raise HTTPException(422, "Task description cannot contain credentials or secrets.")
+    orchestrator = CodingAgentOrchestrator(db)
+    task = orchestrator.create_task(
+        task_text=payload.task,
+        project_name=payload.project_name,
+        workspace_path=payload.workspace_path,
+    )
+    return serialize_coding_task(task)
+
+
+@app.get("/api/coding-tasks", response_model=list)
+def list_coding_tasks(request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    tasks = db.query(CodingTask).order_by(desc(CodingTask.created_at)).limit(50).all()
+    return [serialize_coding_task(t) for t in tasks]
+
+
+@app.get("/api/coding-tasks/{task_id}", response_model=dict)
+def get_coding_task(task_id: int, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    task = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Coding task not found.")
+    return serialize_coding_task(task)
+
+
+@app.post("/api/coding-tasks/{task_id}/plan")
+async def plan_coding_task(task_id: int, payload: CodingTaskPlanRequest, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    orchestrator = CodingAgentOrchestrator(db)
+    try:
+        task = await orchestrator.initialize_and_plan(
+            task_id,
+            workspace_summary=payload.workspace_summary or "",
+            mode=payload.mode or settings.ai_default_mode,
+            provider=payload.provider,
+            model=payload.model,
+        )
+    except ValueError as error:
+        raise HTTPException(404, str(error))
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error))
+    return serialize_coding_task(task)
+
+
+@app.post("/api/coding-tasks/{task_id}/run")
+async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request: Request, db: Session = Depends(get_db)):
+    """Stream autonomous execution events over SSE."""
+    require_local_agent_tools(request)
+
+    async def event_stream():
+        events_queue: list[dict] = []
+
+        def collect(event_data: dict):
+            events_queue.append(event_data)
+
+        orchestrator = CodingAgentOrchestrator(db)
+        try:
+            # Flush any queued events as SSE
+            import asyncio
+
+            async def flush_events():
+                while events_queue:
+                    yield _event(events_queue.pop(0))
+
+            task_coro = orchestrator.run_autonomous_loop(
+                task_id,
+                max_iterations=payload.max_iterations or 12,
+                mode=payload.mode or settings.ai_default_mode,
+                provider=payload.provider,
+                model=payload.model,
+                on_event=collect,
+            )
+
+            # Run the loop while streaming events as they arrive
+            task_future = asyncio.ensure_future(task_coro)
+            while not task_future.done():
+                while events_queue:
+                    yield _event(events_queue.pop(0))
+                await asyncio.sleep(0.1)
+            # Drain remaining
+            while events_queue:
+                yield _event(events_queue.pop(0))
+
+            task = task_future.result()
+            yield _event({"type": "task_update", "task": serialize_coding_task(task)})
+
+        except ValueError as error:
+            yield _event({"type": "error", "details": str(error)})
+        except AIEngineError as error:
+            yield _event({"type": "error", "details": str(error)})
+        except Exception as error:
+            yield _event({"type": "error", "details": f"Agent error: {error}"})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/coding-tasks/{task_id}/approve")
+def approve_coding_task(task_id: int, payload: CodingTaskApprovalRequest, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    orchestrator = CodingAgentOrchestrator(db)
+    try:
+        result = orchestrator.apply_approved_changes(task_id, approved_paths=payload.approved_paths)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    except (StaleFileError, RollbackError) as error:
+        raise HTTPException(409, str(error))
+    return result
+
+
+@app.post("/api/coding-tasks/{task_id}/rollback")
+def rollback_coding_task(task_id: int, payload: CodingTaskRollbackRequest, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    orchestrator = CodingAgentOrchestrator(db)
+    try:
+        result = orchestrator.rollback(task_id, checkpoint_id=payload.checkpoint_id, force=payload.force or False)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    return result
+
+
+@app.post("/api/coding-tasks/{task_id}/cancel")
+def cancel_coding_task(task_id: int, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    orchestrator = CodingAgentOrchestrator(db)
+    try:
+        task = orchestrator.cancel(task_id)
+    except ValueError as error:
+        raise HTTPException(404, str(error))
+    return serialize_coding_task(task)
+

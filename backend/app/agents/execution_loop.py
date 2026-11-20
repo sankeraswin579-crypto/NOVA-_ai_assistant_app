@@ -25,7 +25,7 @@ RULES:
 {{
   "thought": "Your reasoning about what to do next and what the prior tool output showed.",
   "action": {{
-    "tool": "read_file" | "create_file" | "edit_file" | "search_files" | "list_directory",
+    "tool": "read_file" | "create_file" | "edit_file" | "search_files" | "list_directory" | "run_command",
     "parameters": {{ ... }}
   }} | null,
   "is_complete": true | false,

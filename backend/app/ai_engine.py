@@ -1,5 +1,8 @@
+import asyncio
 import ipaddress
 import json
+import logging
+import random
 from dataclasses import dataclass
 from typing import AsyncIterator, Literal, Protocol
 from urllib.parse import urlparse
@@ -7,6 +10,27 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import settings
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Gemini retry helpers
+# ---------------------------------------------------------------------------
+
+_GEMINI_OVERLOAD_SIGNALS = ("503", "MODEL_CAPACITY_EXHAUSTED")
+_GEMINI_MAX_RETRIES = 4
+
+
+def _gemini_overloaded(error: Exception) -> bool:
+    """Return True when the error looks like a transient Gemini capacity issue."""
+    msg = str(error)
+    return any(signal in msg for signal in _GEMINI_OVERLOAD_SIGNALS)
+
+
+def _gemini_retry_delay(attempt: int) -> float:
+    """Exponential back-off with jitter: 2, 4, 8 … seconds (capped at 60)."""
+    return min(60, 2 ** (attempt + 1)) + random.uniform(0, 1)
+
 
 ProviderName = Literal["ollama", "gemini", "openai", "groq", "anthropic"]
 RoutingMode = Literal["local-only", "local-first", "cloud-first"]
@@ -212,26 +236,44 @@ class GeminiAdapter:
         if system:
             body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system)}]}
         endpoint = f"{config.base_url}/models/{model}:streamGenerateContent?alt=sse"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10)) as client:
-            async with client.stream(
-                "POST",
-                endpoint,
-                headers={"x-goog-api-key": config.api_key},
-                json=body,
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = json.loads(line[5:].strip())
-                    metadata = data.get("usageMetadata") or {}
-                    _record_usage(
-                        usage, metadata.get("promptTokenCount"), metadata.get("candidatesTokenCount"),
+
+        for attempt in range(_GEMINI_MAX_RETRIES):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10)) as client:
+                    async with client.stream(
+                        "POST",
+                        endpoint,
+                        headers={"x-goog-api-key": config.api_key},
+                        json=body,
+                    ) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = json.loads(line[5:].strip())
+                            metadata = data.get("usageMetadata") or {}
+                            _record_usage(
+                                usage,
+                                metadata.get("promptTokenCount"),
+                                metadata.get("candidatesTokenCount"),
+                            )
+                            for candidate in data.get("candidates", []):
+                                for part in candidate.get("content", {}).get("parts", []):
+                                    if part.get("text"):
+                                        yield part["text"]
+                return  # stream finished cleanly — exit retry loop
+            except Exception as exc:
+                if _gemini_overloaded(exc) and attempt < _GEMINI_MAX_RETRIES - 1:
+                    delay = _gemini_retry_delay(attempt)
+                    logger.warning(
+                        "Gemini overloaded (attempt %d/%d). Retrying in %.1fs…",
+                        attempt + 1,
+                        _GEMINI_MAX_RETRIES,
+                        delay,
                     )
-                    for candidate in data.get("candidates", []):
-                        for part in candidate.get("content", {}).get("parts", []):
-                            if part.get("text"):
-                                yield part["text"]
+                    await asyncio.sleep(delay)
+                else:
+                    raise
 
     async def check(self, config: ProviderConfig) -> dict:
         async with httpx.AsyncClient(timeout=8) as client:

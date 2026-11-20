@@ -35,8 +35,21 @@ class ListDirectoryInput(BaseModel):
     depth: int = Field(default=2, ge=0, le=5, description="Directory traversal depth.")
 
 
+# Allow-listed command prefixes the agent may execute
+ALLOWED_COMMAND_PREFIXES = (
+    "pytest", "python -m pytest", "npm test", "npm run test",
+    "npm run build", "npm run lint", "python -m mypy",
+    "python -m ruff", "npx tsc", "python -m flake8",
+)
+
+
+class RunCommandInput(BaseModel):
+    command: str = Field(description="Shell command to execute. Must match an allow-listed prefix.")
+    timeout: int = Field(default=30, ge=5, le=120, description="Max seconds to wait for the command.")
+
+
 class ToolCall(BaseModel):
-    tool: Literal["read_file", "create_file", "edit_file", "search_files", "list_directory"]
+    tool: Literal["read_file", "create_file", "edit_file", "search_files", "list_directory", "run_command"]
     parameters: dict[str, Any]
 
 
@@ -112,6 +125,21 @@ TOOL_DEFINITIONS = [
                 "depth": {"type": "integer", "description": "Recursion depth (0 to 5)."},
             },
             "required": [],
+        },
+    },
+    {
+        "name": "run_command",
+        "description": (
+            "Execute a sandboxed terminal command inside the workspace to run tests, linters, or build checks. "
+            "Only allow-listed commands are permitted: pytest, npm test, npm run build, npm run lint, mypy, ruff, tsc, flake8."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Command to execute (allow-listed prefix required)."},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (5-120)."},
+            },
+            "required": ["command"],
         },
     },
 ]

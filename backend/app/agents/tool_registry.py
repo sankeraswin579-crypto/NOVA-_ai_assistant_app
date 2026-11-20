@@ -1,5 +1,7 @@
 from pathlib import Path
 from typing import Any
+import subprocess
+import shlex
 
 from pydantic import ValidationError
 
@@ -36,6 +38,7 @@ class ToolRegistry:
             "edit_file": self._execute_edit_file,
             "search_files": self._execute_search_files,
             "list_directory": self._execute_list_directory,
+            "run_command": self._execute_run_command,
         }
 
         handler = dispatch.get(tool_name)
@@ -209,3 +212,47 @@ class ToolRegistry:
             output=data,
             affected_paths=[e["path"] for e in data["entries"]],
         )
+
+    def _execute_run_command(self, params: dict[str, Any]) -> ToolResult:
+        from .tool_schemas import RunCommandInput, ALLOWED_COMMAND_PREFIXES
+        validated = RunCommandInput.model_validate(params)
+        cmd = validated.command.strip()
+        if not any(cmd.startswith(prefix) for prefix in ALLOWED_COMMAND_PREFIXES):
+            return ToolResult(
+                tool="run_command",
+                status="error",
+                output=None,
+                error=(
+                    f"Command '{cmd}' is not on the allow-list. "
+                    f"Permitted prefixes: {', '.join(ALLOWED_COMMAND_PREFIXES)}"
+                ),
+            )
+        try:
+            result = subprocess.run(
+                shlex.split(cmd),
+                capture_output=True,
+                text=True,
+                timeout=validated.timeout,
+                cwd=self.workspace_root,
+            )
+            output = (result.stdout + result.stderr).strip()
+            return ToolResult(
+                tool="run_command",
+                status="success" if result.returncode == 0 else "error",
+                output={"command": cmd, "returncode": result.returncode, "output": output[:8000]},
+                error=None if result.returncode == 0 else f"Command exited with code {result.returncode}",
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                tool="run_command",
+                status="error",
+                output=None,
+                error=f"Command '{cmd}' timed out after {validated.timeout}s.",
+            )
+        except (OSError, ValueError) as err:
+            return ToolResult(
+                tool="run_command",
+                status="error",
+                output=None,
+                error=str(err),
+            )
