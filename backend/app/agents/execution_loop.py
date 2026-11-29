@@ -9,35 +9,36 @@ from .tool_schemas import TOOL_DEFINITIONS
 
 logger = logging.getLogger(__name__)
 
-CODER_SYSTEM_PROMPT = """You are Nova Autonomous Coding Agent, a world-class software engineer.
-You are working on a multi-file coding task. You have tools to inspect files, search, and propose changes.
+CODER_SYSTEM_PROMPT = """You are Nova Autonomous Coding Agent, a senior local-first software engineer.
+You understand entire repositories, inspect code before editing, make clean targeted changes, run tests/builds, detect errors, and repair bugs autonomously.
 
 TOOLS:
 {tools}
 
 RULES:
-1. Operate step-by-step: PLAN -> ACT -> OBSERVE -> VERIFY.
-2. Read and search files before modifying them. Never guess existing implementations.
-3. To create a new file, call 'create_file' with complete, clean, production-ready code.
-4. To edit an existing file, call 'edit_file' with complete replacement code.
-5. All code must be complete: never use placeholders like '// TODO' or '...rest of code...'.
-6. Return ONLY valid JSON with this exact schema:
+1. Operate step-by-step: INSPECT -> PLAN -> EDIT -> TEST/BUILD -> FIX ERRORS -> VERIFY.
+2. Always read or search files before editing them. Never guess existing implementations.
+3. Prefer 'patch_file' for targeted edits to existing files (provide exact matching lines in 'search' and 'replace'). Use 'edit_file' only when rewriting most of a file, and 'create_file' for new files.
+4. All code must be complete and production-ready: never leave placeholders like '// TODO' or '...rest of code...'.
+5. After making code changes, run relevant checks via 'run_command' (e.g. pytest, npm test, npm run build, npx tsc, python -m ruff) or inspect 'git_diff' to verify your work. If a test or build fails, inspect the error output, fix the root cause, and re-run to confirm it passes.
+6. Return ONLY valid JSON matching this exact schema:
 {{
-  "thought": "Your reasoning about what to do next and what the prior tool output showed.",
+  "thought": "Your reasoning about what the previous output showed and what to do next.",
   "action": {{
-    "tool": "read_file" | "create_file" | "edit_file" | "search_files" | "list_directory" | "run_command",
+    "tool": "read_file" | "create_file" | "patch_file" | "edit_file" | "delete_file" | "search_files" | "list_directory" | "run_command" | "git_status" | "git_diff" | "git_log",
     "parameters": {{ ... }}
   }} | null,
+  "completed_step_id": null,
   "is_complete": true | false,
-  "summary": "Summary of proposed changes if complete, or null if still working"
+  "summary": "Clear summary of changes and verification results if complete, or null if still working"
 }}
 
-When all necessary files have been proposed and verified, set "action": null, "is_complete": true, and provide a clear "summary".
+When all required changes are made and verified, set "action": null, "is_complete": true, and provide a concise "summary".
 """
 
 
 class ExecutionLoop:
-    """Controls the autonomous PLAN -> ACT -> OBSERVE cycle."""
+    """Controls the autonomous PLAN -> ACT -> OBSERVE -> VERIFY cycle."""
 
     def __init__(
         self,
@@ -47,6 +48,10 @@ class ExecutionLoop:
         mode: str = "local-only",
         provider: str | None = None,
         model: str | None = None,
+        workspace_summary: str = "",
+        auto_apply: bool = False,
+        on_stage_proposal: Callable[[dict[str, Any]], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ):
         self.context = context
         self.registry = registry
@@ -54,28 +59,68 @@ class ExecutionLoop:
         self.mode = mode
         self.provider = provider
         self.model = model
+        self.workspace_summary = workspace_summary
+        self.auto_apply = auto_apply
+        self.on_stage_proposal = on_stage_proposal
+        self.should_cancel = should_cancel
+        self._parse_failures = 0
 
     def _emit(self, event_type: str, data: dict[str, Any]):
         if self.event_callback:
             self.event_callback({
-                "iteration": self.context.iteration,
+                "type": event_type,
                 "event_type": event_type,
+                "iteration": self.context.iteration,
                 **data,
             })
+
+    def _advance_plan(self, completed_step_id: int | None = None, tool_succeeded: bool = False):
+        if not self.context.plan:
+            return
+        if isinstance(completed_step_id, int):
+            for step in self.context.plan:
+                if step.get("id") == completed_step_id:
+                    step["status"] = "completed"
+        elif tool_succeeded:
+            in_prog = next((s for s in self.context.plan if s.get("status") == "in_progress"), None)
+            if in_prog:
+                in_prog["status"] = "completed"
+
+        # Ensure next pending step is marked in_progress
+        if not any(s.get("status") == "in_progress" for s in self.context.plan):
+            for step in self.context.plan:
+                if step.get("status") == "pending":
+                    step["status"] = "in_progress"
+                    break
 
     async def step(self) -> bool:
         """
         Execute a single iteration of the autonomous loop.
-        Returns True if the task should continue, False if completed or halted.
+        Returns True if the task should continue, False if completed, cancelled, or halted.
         """
+        if self.should_cancel and self.should_cancel():
+            self.context.status = "cancelled"
+            self.context.summary = "Task cancelled by user."
+            self._emit("cancelled", {"message": "Task cancelled by user."})
+            return False
+
         self.context.iteration += 1
         if self.context.iteration > self.context.max_iterations:
-            self.context.status = "awaiting_approval" if self.context.proposals else "failed"
+            has_pending = any(p.get("action") == "delete" or not self.auto_apply for p in self.context.proposals.values())
+            self.context.status = "awaiting_approval" if (self.context.proposals and has_pending) else (
+                "completed" if self.context.proposals else "failed"
+            )
             self.context.summary = "Reached maximum execution iteration budget."
             self._emit("limit_reached", {"message": "Iteration limit reached. Pausing for review."})
             return False
 
-        # Build prompt
+        # Ensure an initial plan step is active
+        if not any(s.get("status") == "in_progress" for s in self.context.plan):
+            for step in self.context.plan:
+                if step.get("status") == "pending":
+                    step["status"] = "in_progress"
+                    break
+
         prompt = self._build_turn_prompt()
         system = CODER_SYSTEM_PROMPT.format(tools=json.dumps(TOOL_DEFINITIONS, indent=2))
 
@@ -90,7 +135,26 @@ class ExecutionLoop:
                 model=self.model,
             )
             parsed = self._parse_model_response(result.text)
+            self._parse_failures = 0
+        except ValueError as parse_err:
+            self._parse_failures += 1
+            if self._parse_failures <= 2:
+                self._emit("error", {"message": f"Retrying after malformed JSON response ({self._parse_failures}/2)"})
+                self.context.tool_history.append({
+                    "iteration": self.context.iteration,
+                    "tool": "_parser",
+                    "parameters": {},
+                    "status": "error",
+                    "output": None,
+                    "error": f"{parse_err}. Respond with ONLY a valid JSON object matching the schema.",
+                })
+                return True
+            self.context.status = "failed"
+            self.context.error_message = f"Model response parse error: {parse_err}"
+            self._emit("error", {"message": self.context.error_message})
+            return False
         except Exception as err:
+            self.context.status = "failed"
             self.context.error_message = f"Model generation error: {err}"
             self._emit("error", {"message": str(err)})
             return False
@@ -98,12 +162,20 @@ class ExecutionLoop:
         thought = parsed.get("thought", "")
         self._emit("thought", {"thought": thought})
 
-        is_complete = parsed.get("is_complete", False)
+        is_complete = bool(parsed.get("is_complete", False))
         action = parsed.get("action")
+        completed_step_id = parsed.get("completed_step_id")
 
         if is_complete or not action:
-            self.context.status = "awaiting_approval" if self.context.proposals else "completed"
-            self.context.summary = parsed.get("summary") or "Coding task complete. Review proposed changes."
+            for step in self.context.plan:
+                if step.get("status") in ("pending", "in_progress"):
+                    step["status"] = "completed"
+            has_unapplied = any(
+                p.get("action") == "delete" or not p.get("_applied_in_loop")
+                for p in self.context.proposals.values()
+            )
+            self.context.status = "awaiting_approval" if (self.context.proposals and has_unapplied) else "completed"
+            self.context.summary = parsed.get("summary") or "Coding task complete. Review changes."
             self._emit("completed", {
                 "summary": self.context.summary,
                 "proposals_count": len(self.context.proposals),
@@ -111,53 +183,89 @@ class ExecutionLoop:
             return False
 
         tool_name = action.get("tool")
-        parameters = action.get("parameters", {})
+        parameters = action.get("parameters") or {}
 
         self._emit("tool_call", {
             "tool": tool_name,
             "parameters": parameters,
         })
 
-        # Execute tool
         tool_result = self.registry.execute(tool_name, parameters)
         self.context.record_tool_execution(tool_name, parameters, tool_result)
+
+        # In autonomous edit & verify mode, apply non-destructive edits via checkpoint so tests/builds see real code
+        if (
+            self.auto_apply
+            and self.on_stage_proposal
+            and tool_result.status == "success"
+            and tool_name in ("create_file", "edit_file", "patch_file")
+            and isinstance(tool_result.output, dict)
+        ):
+            try:
+                self.on_stage_proposal(tool_result.output)
+                tool_result.output["_applied_in_loop"] = True
+                if tool_result.output.get("path") in self.context.proposals:
+                    self.context.proposals[tool_result.output["path"]]["_applied_in_loop"] = True
+            except Exception as apply_err:
+                tool_result.status = "error"
+                tool_result.error = f"Failed to stage edit in workspace: {apply_err}"
 
         self._emit("observation", {
             "tool": tool_name,
             "status": tool_result.status,
-            "output": str(tool_result.output)[:1000] if tool_result.output else None,
+            "output": self._format_output_preview(tool_result.output, limit=1500),
             "error": tool_result.error,
             "affected_paths": tool_result.affected_paths,
         })
 
-        # Check if plan can advance
-        if tool_result.status == "success":
-            for step in self.context.plan:
-                if step.get("status") == "in_progress":
-                    step["status"] = "completed"
-                    break
-
+        self._advance_plan(
+            completed_step_id=completed_step_id,
+            tool_succeeded=(tool_result.status == "success"),
+        )
         return True
+
+    def _format_output_preview(self, output: Any, limit: int = 1500) -> str | None:
+        if output is None:
+            return None
+        if isinstance(output, (dict, list)):
+            text = json.dumps(output, ensure_ascii=False)
+        else:
+            text = str(output)
+        return text[:limit]
 
     def _build_turn_prompt(self) -> str:
         proposals_summary = [
-            f"- {p['path']} ({p.get('action')}, +{p.get('additions', 0)}, -{p.get('deletions', 0)})"
+            f"- {p['path']} ({p.get('action')}, +{p.get('additions', 0)}, -{p.get('deletions', 0)}"
+            f"{', applied-with-checkpoint' if p.get('_applied_in_loop') else ', pending-approval'})"
             for p in self.context.proposals.values()
         ]
 
         history_summary = []
-        for h in self.context.tool_history[-6:]:
-            out_preview = str(h.get('output'))[:400]
-            err_preview = h.get('error') or ''
+        recent = self.context.tool_history[-8:]
+        for idx, h in enumerate(recent):
+            # Give the most recent 2 observations larger context so the agent sees file contents and test errors
+            char_budget = 3000 if idx >= len(recent) - 2 else 1000
+            out_preview = self._format_output_preview(h.get("output"), limit=char_budget) or ""
+            err_preview = (h.get("error") or "")[:1200]
             history_summary.append(
-                f"[{h.get('tool')}] status={h.get('status')} {f'error={err_preview}' if err_preview else f'output={out_preview}'}"
+                f"[iter {h.get('iteration')} · {h.get('tool')}] status={h.get('status')} "
+                f"{f'error={err_preview}' if err_preview else f'output={out_preview}'}"
             )
+
+        workspace_block = f"WORKSPACE CONTEXT:\n{self.workspace_summary[:6000]}\n\n" if self.workspace_summary else ""
+        mode_note = (
+            "EXECUTION MODE: Autonomous Edit & Verify (non-destructive edits are checkpointed and written so run_command tests real files; delete_file stays staged for approval).\n\n"
+            if self.auto_apply
+            else "EXECUTION MODE: Safe Proposal Mode (edits are staged in memory and readable via read_file until user approves).\n\n"
+        )
 
         return (
             f"TASK GOAL:\n{self.context.goal}\n\n"
+            f"{workspace_block}"
+            f"{mode_note}"
             f"CURRENT PLAN:\n{json.dumps(self.context.plan, indent=2)}\n\n"
-            f"CURRENT ACCUMULATED PROPOSALS ({len(self.context.proposals)} files):\n"
-            f"{chr(10).join(proposals_summary) if proposals_summary else 'No proposals created yet.'}\n\n"
+            f"CURRENT ACCUMULATED CHANGES ({len(self.context.proposals)} files):\n"
+            f"{chr(10).join(proposals_summary) if proposals_summary else 'No changes staged yet.'}\n\n"
             f"RECENT TOOL OBSERVATIONS:\n"
             f"{chr(10).join(history_summary) if history_summary else 'No tools executed yet.'}\n\n"
             f"Iteration {self.context.iteration}/{self.context.max_iterations}. Decide the next action."
@@ -169,7 +277,6 @@ class ExecutionLoop:
             lines = cleaned.splitlines()
             cleaned = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
 
-        # If wrapped with arbitrary text, try finding first { and last }
         start_idx = cleaned.find("{")
         end_idx = cleaned.rfind("}")
         if start_idx != -1 and end_idx != -1 and end_idx > start_idx:

@@ -272,7 +272,7 @@ async function validateProposedChange(root, change) {
   if (!change || typeof change !== 'object' ||
       typeof change.path !== 'string' ||
       typeof change.originalContent !== 'string' ||
-      change.originalContent.length > 20000 ||
+      change.originalContent.length > 200000 ||
       typeof change.proposedContent !== 'string' ||
       change.proposedContent.length > 200000) {
     throw new Error('Invalid proposed file change.')
@@ -280,7 +280,7 @@ async function validateProposedChange(root, change) {
   if (sanitizeContent(change.proposedContent).containsSensitiveData) {
     throw new Error('Proposed content contains sensitive values.')
   }
-  const { absolutePath, relativePath } = await assertRegularProjectFile(root, change.path)
+  const { absolutePath, relativePath } = await assertRegularProjectFile(root, change.path, { maxSize: 200000 })
   const currentContent = await fs.promises.readFile(absolutePath, 'utf8')
   if (sanitizeContent(currentContent).containsSensitiveData) {
     throw new Error('Files containing sensitive values cannot be modified by a proposal.')
@@ -821,16 +821,165 @@ async function getWorkspaceIntelligence(root, files) {
   }
 }
 
+async function readEditorFile(root, relativePath) {
+  const { absolutePath, relativePath: safePath } = await assertRegularProjectFile(root, relativePath, { maxSize: 200000 })
+  const rawContent = await fs.promises.readFile(absolutePath, 'utf8')
+  const sanitized = sanitizeContent(rawContent)
+  return {
+    path: safePath.split(path.sep).join('/'),
+    content: sanitized.content,
+    containsSensitiveData: sanitized.containsSensitiveData,
+    truncated: false,
+  }
+}
+
+async function createProjectFile(root, relativePath, content = '') {
+  if (typeof content !== 'string' || content.length > 200000) {
+    throw new Error('Invalid file content.')
+  }
+  if (sanitizeContent(content).containsSensitiveData) {
+    throw new Error('File content cannot contain sensitive values.')
+  }
+  const absolutePath = resolveProjectPath(root, relativePath)
+  const segments = relativePath.split(/[\\/]/)
+  let current = root
+  for (const segment of segments.slice(0, -1)) {
+    current = path.join(current, segment)
+    try {
+      const stat = await fs.promises.lstat(current)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error('Target folder cannot contain symbolic links or non-directory segments.')
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        await fs.promises.mkdir(current)
+      } else {
+        throw err
+      }
+    }
+  }
+  const rootRealPath = await fs.promises.realpath(root)
+  const parentRealPath = await fs.promises.realpath(path.dirname(absolutePath))
+  const relParent = path.relative(rootRealPath, parentRealPath)
+  if (relParent.startsWith(`..${path.sep}`) || relParent === '..' || path.isAbsolute(relParent)) {
+    throw new Error('File must stay inside the selected folder.')
+  }
+  await fs.promises.writeFile(absolutePath, content, { encoding: 'utf8', flag: 'wx' })
+  return { path: path.relative(root, absolutePath).split(path.sep).join('/') }
+}
+
+async function deleteProjectFile(root, backupRoot, relativePath, approved) {
+  if (approved !== true) throw new Error('Deleting a project file requires explicit approval.')
+  const { absolutePath, relativePath: safePath } = await assertRegularProjectFile(root, relativePath, { maxSize: 200000 })
+  const backupPath = path.join(backupRoot, new Date().toISOString().replace(/[:.]/g, '-'), ...safePath.split(path.sep))
+  await ensureSafeBackupDirectory(backupRoot, path.dirname(backupPath))
+  await fs.promises.copyFile(absolutePath, backupPath, fs.constants.COPYFILE_EXCL)
+  await fs.promises.unlink(absolutePath)
+  return { deleted: true, path: safePath.split(path.sep).join('/'), backupPath }
+}
+
+const READONLY_TERMINAL_PREFIXES = [
+  'git status',
+  'git diff',
+  'git log',
+  'git branch',
+  'git show',
+  'python --version',
+  'node --version',
+  'npm --version',
+]
+
+const ALLOWED_TERMINAL_BINARIES = new Set([
+  'git',
+  'npm',
+  'npx',
+  'node',
+  'python',
+  'pytest',
+  'pip',
+  'cargo',
+  'go',
+  'powershell',
+  'pwsh',
+])
+
+function splitCommandArgs(commandString) {
+  if (typeof commandString !== 'string' || !commandString.trim() || commandString.length > 1000) {
+    throw new Error('Enter a valid command (max 1,000 characters).')
+  }
+  if (/[;&|`$><\r\n]/.test(commandString)) {
+    throw new Error('Shell chaining, pipes, and redirections are not permitted.')
+  }
+  const args = []
+  let current = ''
+  let quote = null
+  for (let i = 0; i < commandString.length; i += 1) {
+    const ch = commandString[i]
+    if (quote) {
+      if (ch === quote) quote = null
+      else current += ch
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        args.push(current)
+        current = ''
+      }
+    } else {
+      current += ch
+    }
+  }
+  if (quote) throw new Error('Unclosed quote in command.')
+  if (current) args.push(current)
+  if (!args.length) throw new Error('Empty command.')
+
+  const binary = path.basename(args[0]).toLowerCase().replace(/\.(exe|cmd|bat)$/, '')
+  if (!ALLOWED_TERMINAL_BINARIES.has(binary)) {
+    throw new Error(`Command '${args[0]}' is not permitted. Supported: ${[...ALLOWED_TERMINAL_BINARIES].join(', ')}`)
+  }
+  const normalized = commandString.trim().toLowerCase()
+  const isReadOnly = READONLY_TERMINAL_PREFIXES.some(prefix => normalized === prefix || normalized.startsWith(`${prefix} `))
+  return { executable: args[0], binary, args: args.slice(1), isReadOnly }
+}
+
+function parseGitStatusOutput(rawOutput) {
+  const lines = (rawOutput || '').split(/\r?\n/).filter(Boolean)
+  let branch = ''
+  const files = []
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      branch = line.slice(3).trim()
+      continue
+    }
+    if (line.length >= 4) {
+      const x = line[0]
+      const y = line[1]
+      const filePath = line.slice(3).trim()
+      files.push({
+        path: filePath,
+        indexStatus: x,
+        worktreeStatus: y,
+        status: `${x}${y}`.trim() || 'M',
+      })
+    }
+  }
+  return { branch, files }
+}
+
 module.exports = {
   analyzeSourceFile,
   applyApprovedChange,
   approvedTestCommand,
   collectIndexFiles,
+  createProjectFile,
+  deleteProjectFile,
   detectLanguagesAndFrameworks,
   detectTestCommands,
   generateArchitectureSummary,
   getWorkspaceIntelligence,
   isAllowedFile,
+  parseGitStatusOutput,
+  readEditorFile,
   readProjectFiles,
   relatedProjectPaths,
   resolveProjectPath,
@@ -838,6 +987,7 @@ module.exports = {
   sanitizeContent,
   searchProjectFiles,
   searchWorkspace,
+  splitCommandArgs,
   testEnvironment,
   validateProposedChange,
   retrieveRelevantFiles,

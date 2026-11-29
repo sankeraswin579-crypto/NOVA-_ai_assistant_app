@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  Activity, Check, ChevronDown, ChevronRight, Copy, FileCode2,
-  Folder, FolderOpen, GitBranch, Play, RefreshCw, Search, ShieldCheck, Sparkles,
-  WandSparkles, X
+  Activity, Check, ChevronDown, ChevronRight, Copy, Edit3, FileCode2, FilePlus2,
+  Folder, FolderOpen, GitBranch, Play, RefreshCw, Save, Search, ShieldCheck, Sparkles,
+  Terminal, Trash2, WandSparkles, X
 } from 'lucide-react'
 import {
   apiAtBaseUrl, fetchProjectMemory, fetchRepositoryIndex, getApiBaseUrl, isLocalApiBaseUrl,
   saveProjectMemory, type ProjectMemoryRecord, type RepositoryIndex,
 } from './api'
+import { DiffViewer } from './CodingAgentPanel'
 
 // NOTE: if these three types are already declared globally (e.g. in a .d.ts for window.novaDesktop),
 // delete them here so there is one source of truth.
@@ -38,6 +39,7 @@ type Props = {
   onAttachToChat: () => void
   onRefresh: () => Promise<void>
   onTogglePath: (path: string) => void
+  onSendToCodingAgent?: (prompt: string) => void
 }
 type TreeNode = { name: string; path: string; files: string[]; folders: Map<string, TreeNode> }
 
@@ -199,8 +201,9 @@ export default function ProjectWorkspace({
   onAttachToChat,
   onRefresh,
   onTogglePath,
+  onSendToCodingAgent,
 }: Props) {
-  const [activeTab, setActiveTab] = useState<'explorer' | 'architecture'>('explorer')
+  const [activeTab, setActiveTab] = useState<'explorer' | 'git' | 'terminal' | 'architecture'>('explorer')
 
   // Search states
   const [searchMode, setSearchMode] = useState<'quick' | 'advanced'>('quick')
@@ -211,11 +214,30 @@ export default function ProjectWorkspace({
   const [results, setResults] = useState<{ path: string; score: number; snippet: string }[]>([])
   const [advancedMatches, setAdvancedMatches] = useState<WorkspaceSearchMatch[]>([])
 
-  // File viewing & analysis states
+  // File viewing, editing & analysis states
   const [activePath, setActivePath] = useState('')
   const [activeFile, setActiveFile] = useState<ProjectFile | null>(null)
+  const [isEditingFile, setIsEditingFile] = useState(false)
+  const [editorText, setEditorText] = useState('')
+  const [newFilePath, setNewFilePath] = useState('')
+  const [showNewFileRow, setShowNewFileRow] = useState(false)
+  const [editorBusy, setEditorBusy] = useState(false)
+  const [editorNotice, setEditorNotice] = useState('')
   const [fileAnalysis, setFileAnalysis] = useState<SourceFileAnalysis | null>(null)
   const [showSymbols, setShowSymbols] = useState(true)
+
+  // Git integration states
+  const [gitStatusData, setGitStatusData] = useState<GitStatusResult | null>(null)
+  const [gitDiffText, setGitDiffText] = useState('')
+  const [gitCommits, setGitCommits] = useState<string[]>([])
+  const [gitSelectedPath, setGitSelectedPath] = useState<string | undefined>(undefined)
+  const [gitBusy, setGitBusy] = useState(false)
+  const [gitReview, setGitReview] = useState<{ summary: string; overall_risk: string; findings: any[] } | null>(null)
+
+  // Terminal states
+  const [termCommand, setTermCommand] = useState('git status')
+  const [termRunning, setTermRunning] = useState(false)
+  const [termHistory, setTermHistory] = useState<{ command: string; exitCode: number | null; output: string }[]>([])
 
   // Proposals & tests
   const [task, setTask] = useState('')
@@ -325,10 +347,15 @@ export default function ProjectWorkspace({
   async function openFile(path: string) {
     if (!window.novaDesktop || !project) return
     setActivePath(path)
+    setIsEditingFile(false)
+    setEditorNotice('')
     setError('')
     try {
-      const [file] = await window.novaDesktop.readProjectFiles(project.id, [path])
+      const file = window.novaDesktop.readEditorFile
+        ? await window.novaDesktop.readEditorFile(project.id, path)
+        : (await window.novaDesktop.readProjectFiles(project.id, [path]))[0]
       setActiveFile(file || null)
+      setEditorText(file?.content || '')
 
       if (window.novaDesktop.analyzeSourceFile) {
         try {
@@ -340,6 +367,138 @@ export default function ProjectWorkspace({
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not read project file')
+    }
+  }
+
+  async function saveActiveFile() {
+    if (!window.novaDesktop?.saveEditorFile || !project || !activePath || !activeFile) return
+    setEditorBusy(true)
+    setError('')
+    setEditorNotice('')
+    try {
+      const res = await window.novaDesktop.saveEditorFile(project.id, {
+        path: activePath,
+        originalContent: activeFile.content,
+        proposedContent: editorText,
+      })
+      if (res.saved) {
+        setActiveFile({ ...activeFile, content: editorText })
+        setIsEditingFile(false)
+        setEditorNotice('Saved with backup.')
+        await onRefresh()
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save file')
+    } finally {
+      setEditorBusy(false)
+    }
+  }
+
+  async function createNewFile() {
+    if (!window.novaDesktop?.createProjectFile || !project || !newFilePath.trim()) return
+    setEditorBusy(true)
+    setError('')
+    try {
+      const res = await window.novaDesktop.createProjectFile(project.id, newFilePath.trim(), '')
+      setNewFilePath('')
+      setShowNewFileRow(false)
+      await onRefresh()
+      await openFile(res.path)
+      setIsEditingFile(true)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not create file')
+    } finally {
+      setEditorBusy(false)
+    }
+  }
+
+  async function deleteActiveFile() {
+    if (!window.novaDesktop?.deleteProjectFile || !project || !activePath) return
+    setEditorBusy(true)
+    setError('')
+    try {
+      const res = await window.novaDesktop.deleteProjectFile(project.id, activePath)
+      if (res.deleted) {
+        setActivePath('')
+        setActiveFile(null)
+        setFileAnalysis(null)
+        setIsEditingFile(false)
+        await onRefresh()
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete file')
+    } finally {
+      setEditorBusy(false)
+    }
+  }
+
+  async function refreshGit(targetPath?: string) {
+    if (!window.novaDesktop?.gitStatus || !project) return
+    setGitBusy(true)
+    setError('')
+    setGitReview(null)
+    try {
+      const [statusRes, diffRes, logRes] = await Promise.all([
+        window.novaDesktop.gitStatus(project.id),
+        window.novaDesktop.gitDiff ? window.novaDesktop.gitDiff(project.id, targetPath) : Promise.resolve({ exitCode: 0, diff: '' }),
+        window.novaDesktop.gitLog ? window.novaDesktop.gitLog(project.id, 15) : Promise.resolve({ exitCode: 0, commits: [], raw: '' }),
+      ])
+      setGitStatusData(statusRes)
+      setGitSelectedPath(targetPath)
+      setGitDiffText(diffRes.diff || '')
+      setGitCommits(logRes.commits || [])
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not inspect Git status')
+    } finally {
+      setGitBusy(false)
+    }
+  }
+
+  async function reviewGitDiff() {
+    if (!gitDiffText.trim() || gitBusy) return
+    setGitBusy(true)
+    setError('')
+    try {
+      const base = await getApiBaseUrl()
+      if (!isLocalApiBaseUrl(base)) throw new Error('Code review is restricted to a local Nova API.')
+      const result = await apiAtBaseUrl<{ summary: string; overall_risk: string; findings: any[] }>(
+        base,
+        '/api/projects/review-diff',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            diff: gitDiffText.slice(0, 75000),
+            goal: gitSelectedPath ? `Review changes in ${gitSelectedPath}` : 'Review workspace git diff',
+            mode: 'local-only',
+          }),
+          redirect: 'error',
+        },
+      )
+      setGitReview(result)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'AI code review failed')
+    } finally {
+      setGitBusy(false)
+    }
+  }
+
+  async function runTerminal(cmdOverride?: string) {
+    const cmd = (cmdOverride ?? termCommand).trim()
+    if (!cmd || !project || !window.novaDesktop?.runTerminalCommand || termRunning) return
+    setTermRunning(true)
+    setError('')
+    try {
+      const res = await window.novaDesktop.runTerminalCommand(project.id, cmd)
+      if (!res.approved) {
+        setTermHistory(h => [{ command: cmd, exitCode: null, output: '[Command cancelled by user.]' }, ...h])
+        return
+      }
+      setTermHistory(h => [{ command: res.command || cmd, exitCode: res.exitCode, output: res.output || '(no output)' }, ...h])
+      await onRefresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Terminal command failed')
+    } finally {
+      setTermRunning(false)
     }
   }
 
@@ -551,6 +710,18 @@ export default function ProjectWorkspace({
                   <FileCode2 size={13} /> Code Explorer
                 </button>
                 <button
+                  className={`subtle-button ${activeTab === 'git' ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('git'); void refreshGit() }}
+                >
+                  <GitBranch size={13} /> Git
+                </button>
+                <button
+                  className={`subtle-button ${activeTab === 'terminal' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('terminal')}
+                >
+                  <Terminal size={13} /> Terminal
+                </button>
+                <button
                   className={`subtle-button ${activeTab === 'architecture' ? 'active' : ''}`}
                   onClick={() => setActiveTab('architecture')}
                 >
@@ -623,6 +794,165 @@ export default function ProjectWorkspace({
                 {archSummary || 'Generating architecture summary...'}
               </pre>
             </div>
+          ) : activeTab === 'git' ? (
+            <div className="panel" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div className="panel-title" style={{ margin: 0 }}>
+                  <GitBranch size={18} />
+                  <strong>Git Integration {gitStatusData?.branch ? `· ${gitStatusData.branch}` : ''}</strong>
+                </div>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button className="subtle-button" disabled={gitBusy || !gitDiffText.trim()} onClick={() => void reviewGitDiff()}>
+                    <Sparkles size={13} /> {gitBusy ? 'Reviewing…' : 'AI Review Diff'}
+                  </button>
+                  <button className="subtle-button" disabled={gitBusy} onClick={() => void refreshGit()}>
+                    <RefreshCw size={13} /> Refresh
+                  </button>
+                </div>
+              </div>
+
+              {gitStatusData && !gitStatusData.isRepo ? (
+                <div className="empty-panel">This workspace is not a Git repository (or Git is unavailable).</div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: '14px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <strong style={{ fontSize: '12px', color: '#94a3b8' }}>
+                      Changed Files ({gitStatusData?.files.length || 0})
+                    </strong>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '260px', overflow: 'auto' }}>
+                      <button
+                        className={`subtle-button ${!gitSelectedPath ? 'active' : ''}`}
+                        style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                        onClick={() => void refreshGit(undefined)}
+                      >
+                        <span>All working tree changes</span>
+                      </button>
+                      {(gitStatusData?.files || []).map(f => (
+                        <button
+                          key={f.path}
+                          className={`subtle-button ${gitSelectedPath === f.path ? 'active' : ''}`}
+                          style={{ justifyContent: 'space-between', textAlign: 'left', fontSize: '11px' }}
+                          onClick={() => void refreshGit(f.path)}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.path}</span>
+                          <code style={{ color: '#38bdf8' }}>{f.status}</code>
+                        </button>
+                      ))}
+                    </div>
+
+                    <strong style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>
+                      Recent Commits
+                    </strong>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '220px', overflow: 'auto', fontSize: '11px', color: '#cbd5e1' }}>
+                      {gitCommits.length ? gitCommits.map((c, idx) => (
+                        <div key={idx} style={{ padding: '4px 8px', background: '#090e18', borderRadius: '6px', fontFamily: 'monospace' }}>{c}</div>
+                      )) : <span style={{ color: '#64748b' }}>No commits found.</span>}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 }}>
+                    <strong style={{ fontSize: '12px', color: '#94a3b8' }}>
+                      Unified Diff {gitSelectedPath ? `— ${gitSelectedPath}` : '(workspace)'}
+                    </strong>
+                    <DiffViewer diff={gitDiffText || 'No uncommitted working-tree diff.'} />
+
+                    {gitReview && (
+                      <div className="agent-review-card">
+                        <div className="agent-review-header">
+                          <strong>AI Code Review</strong>
+                          <span className={`review-risk-badge review-risk--${gitReview.overall_risk}`}>
+                            Risk: {gitReview.overall_risk.toUpperCase()}
+                          </span>
+                        </div>
+                        <p className="agent-review-summary">{gitReview.summary}</p>
+                        {gitReview.findings.map((f, idx) => (
+                          <div key={idx} className={`review-finding review-finding--${f.severity || 'info'}`}>
+                            <div className="review-finding-head">
+                              <span className="review-sev">{String(f.severity || 'info').toUpperCase()}</span>
+                              <strong>{f.title}</strong>
+                              {f.file && <code>{f.file}</code>}
+                            </div>
+                            <p>{f.detail}</p>
+                            {f.suggestion && <small>Suggestion: {f.suggestion}</small>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : activeTab === 'terminal' ? (
+            <div className="panel" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div className="panel-title" style={{ margin: 0 }}>
+                <Terminal size={18} />
+                <strong>Workspace Terminal Agent</strong>
+              </div>
+              <p style={{ margin: 0, fontSize: '12px', color: '#94a3b8' }}>
+                Run git, npm, python, pytest, cargo, go, or PowerShell commands locally inside <strong>{project.name}</strong>. Mutating commands ask for OS confirmation.
+              </p>
+
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <input
+                  value={termCommand}
+                  onChange={e => setTermCommand(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter') void runTerminal() }}
+                  placeholder="e.g. pytest -q, npm run build, git status, powershell -Command Get-ChildItem"
+                  style={{ flex: 1, padding: '8px 12px', borderRadius: '8px', background: '#090e18', border: '1px solid #ffffff1a', color: '#e2e8f0', fontFamily: 'monospace', fontSize: '12px' }}
+                />
+                <button className="primary-button" disabled={termRunning || !termCommand.trim()} onClick={() => void runTerminal()}>
+                  <Play size={13} /> {termRunning ? 'Running…' : 'Run'}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {['git status', 'git diff --stat', 'pytest -q', 'npm test', 'npm run build', 'python --version'].map(preset => (
+                  <button
+                    key={preset}
+                    className="subtle-button"
+                    style={{ fontSize: '11px', fontFamily: 'monospace', padding: '4px 8px' }}
+                    disabled={termRunning}
+                    onClick={() => { setTermCommand(preset); void runTerminal(preset) }}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {termHistory.map((entry, idx) => (
+                  <div key={idx} style={{ background: '#050811', border: '1px solid #ffffff14', borderRadius: '8px', padding: '12px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <code style={{ color: '#38bdf8', fontSize: '12px' }}>$ {entry.command}</code>
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        {entry.exitCode !== null && (
+                          <span style={{ fontSize: '11px', color: entry.exitCode === 0 ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+                            exit {entry.exitCode}
+                          </span>
+                        )}
+                        {entry.exitCode !== null && entry.exitCode !== 0 && onSendToCodingAgent && (
+                          <button
+                            className="subtle-button"
+                            style={{ fontSize: '11px', padding: '3px 8px' }}
+                            onClick={() => onSendToCodingAgent(
+                              `Fix the error from running \`${entry.command}\`:\n\n${entry.output.slice(0, 4000)}`
+                            )}
+                          >
+                            <WandSparkles size={12} /> Fix with Coding Agent
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <pre style={{ margin: 0, maxHeight: '280px', overflow: 'auto', fontSize: '11px', color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>
+                      {entry.output}
+                    </pre>
+                  </div>
+                ))}
+                {!termHistory.length && (
+                  <div className="empty-panel">No commands run in this session yet.</div>
+                )}
+              </div>
+            </div>
           ) : (
             <>
               {/* Search toolbar */}
@@ -691,10 +1021,36 @@ export default function ProjectWorkspace({
               <div className="project-explorer-layout">
                 {/* Left column: file tree or search results */}
                 <div className="panel project-file-panel">
-                  <div className="panel-title">
-                    <FolderOpen size={16} />
-                    <strong>Project files</strong>
+                  <div className="panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <FolderOpen size={16} />
+                      <strong>Project files</strong>
+                    </span>
+                    {window.novaDesktop?.createProjectFile && (
+                      <button
+                        className="subtle-button"
+                        style={{ padding: '2px 7px', fontSize: '10px' }}
+                        onClick={() => setShowNewFileRow(s => !s)}
+                        title="Create new file"
+                      >
+                        <FilePlus2 size={12} /> New file
+                      </button>
+                    )}
                   </div>
+                  {showNewFileRow && (
+                    <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
+                      <input
+                        value={newFilePath}
+                        onChange={e => setNewFilePath(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') void createNewFile() }}
+                        placeholder="src/new_file.ts"
+                        style={{ flex: 1, padding: '4px 8px', fontSize: '11px', background: '#090e18', border: '1px solid #ffffff1f', borderRadius: '6px', color: '#e2e8f0' }}
+                      />
+                      <button className="primary-button" style={{ padding: '4px 10px', fontSize: '11px' }} disabled={editorBusy || !newFilePath.trim()} onClick={() => void createNewFile()}>
+                        Create
+                      </button>
+                    </div>
+                  )}
 
                   {query.trim() ? (
                     <div className="project-search-results">
@@ -741,26 +1097,52 @@ export default function ProjectWorkspace({
 
                 {/* Right column: preview, intelligence, proposals, tests */}
                 <div className="project-tools-column">
-                  {/* File preview */}
+                  {/* File preview & code editor */}
                   <div className="panel project-preview">
                     <div
                       className="panel-title"
-                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
                         <FileCode2 size={16} />
                         <strong>{activePath || 'File preview'}</strong>
                       </div>
-                      {fileAnalysis && (
-                        <div style={{ display: 'flex', gap: '6px', fontSize: '9px', color: '#7e8fae' }}>
-                          <span>{fileAnalysis.language}</span>
-                          <span>·</span>
-                          <span>{fileAnalysis.metrics.totalLines} lines ({fileAnalysis.metrics.codeLines} code)</span>
-                          <span>·</span>
-                          <span>~{fileAnalysis.metrics.estimatedTokens} tokens</span>
-                        </div>
-                      )}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        {fileAnalysis && (
+                          <div style={{ display: 'flex', gap: '6px', fontSize: '9px', color: '#7e8fae' }}>
+                            <span>{fileAnalysis.language}</span>
+                            <span>·</span>
+                            <span>{fileAnalysis.metrics.totalLines} lines</span>
+                            <span>·</span>
+                            <span>~{fileAnalysis.metrics.estimatedTokens} tokens</span>
+                          </div>
+                        )}
+                        {activeFile && !activeFile.containsSensitiveData && window.novaDesktop?.saveEditorFile && (
+                          <>
+                            {isEditingFile ? (
+                              <>
+                                <button className="primary-button" style={{ padding: '3px 9px', fontSize: '11px' }} disabled={editorBusy || editorText === activeFile.content} onClick={() => void saveActiveFile()}>
+                                  <Save size={12} /> {editorBusy ? 'Saving…' : 'Save'}
+                                </button>
+                                <button className="subtle-button" style={{ padding: '3px 9px', fontSize: '11px' }} disabled={editorBusy} onClick={() => { setEditorText(activeFile.content); setIsEditingFile(false) }}>
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button className="subtle-button" style={{ padding: '3px 9px', fontSize: '11px' }} onClick={() => { setEditorText(activeFile.content); setIsEditingFile(true); setEditorNotice('') }}>
+                                <Edit3 size={12} /> Edit
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {activePath && window.novaDesktop?.deleteProjectFile && (
+                          <button className="subtle-button" style={{ padding: '3px 8px', fontSize: '11px', color: '#fca5a5' }} disabled={editorBusy} onClick={() => void deleteActiveFile()} title="Delete file (with backup)">
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {editorNotice && <div style={{ fontSize: '11px', color: '#6ee7b7', marginBottom: '6px' }}>{editorNotice}</div>}
 
                     {activeFile?.containsSensitiveData && (
                       <div className="project-redaction">
@@ -829,7 +1211,29 @@ export default function ProjectWorkspace({
                       </div>
                     )}
 
-                    <pre>{activeFile?.content || 'Select a file to preview it locally.'}</pre>
+                    {isEditingFile ? (
+                      <textarea
+                        value={editorText}
+                        onChange={e => setEditorText(e.target.value)}
+                        rows={18}
+                        spellCheck={false}
+                        style={{
+                          width: '100%',
+                          minHeight: '320px',
+                          background: '#060a12',
+                          color: '#e2e8f0',
+                          border: '1px solid #38bdf844',
+                          borderRadius: '8px',
+                          padding: '12px',
+                          fontFamily: 'Consolas, monospace',
+                          fontSize: '12px',
+                          lineHeight: 1.5,
+                          resize: 'vertical',
+                        }}
+                      />
+                    ) : (
+                      <pre>{activeFile?.content || 'Select a file to preview or edit it locally.'}</pre>
+                    )}
                   </div>
 
                   {/* Repository intelligence + project memory */}

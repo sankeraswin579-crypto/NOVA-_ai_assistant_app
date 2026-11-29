@@ -60,6 +60,20 @@ declare global {
     results: WorkspaceSearchMatch[]
   }
 
+  interface GitStatusFile {
+    path: string
+    indexStatus: string
+    worktreeStatus: string
+    status: string
+  }
+
+  interface GitStatusResult {
+    isRepo: boolean
+    branch: string
+    files: GitStatusFile[]
+    raw: string
+  }
+
   type ProjectFile = { path: string; content: string; containsSensitiveData?: boolean; truncated?: boolean }
 
   interface Window {
@@ -68,16 +82,24 @@ declare global {
       desktop: boolean
       getApiUrl: () => Promise<string>
       setApiUrl: (url: string) => Promise<string>
-      chooseProject: () => Promise<{ id: string; name: string; files: string[]; intelligence?: WorkspaceIntelligence } | null>
-      refreshProject: (projectId: string) => Promise<{ id: string; name: string; files: string[]; intelligence?: WorkspaceIntelligence }>
+      chooseProject: () => Promise<{ id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence } | null>
+      refreshProject: (projectId: string) => Promise<{ id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence }>
       readProjectFiles: (projectId: string, paths: string[]) => Promise<ProjectFile[]>
       searchProjectFiles: (projectId: string, files: string[], query: string) => Promise<{ path: string; score: number; snippet: string }[]>
       retrieveProjectContext: (projectId: string, files: string[], query: string, selectedPaths: string[]) => Promise<ProjectFile[]>
       applyProjectChange: (projectId: string, change: { path: string; originalContent: string; proposedContent: string }, approved: boolean) => Promise<{ applied: boolean; path?: string; backupPath?: string }>
+      readEditorFile: (projectId: string, path: string) => Promise<ProjectFile>
+      saveEditorFile: (projectId: string, change: { path: string; originalContent: string; proposedContent: string }) => Promise<{ saved: boolean; path?: string; backupPath?: string }>
+      createProjectFile: (projectId: string, path: string, content: string) => Promise<{ created: boolean; path: string }>
+      deleteProjectFile: (projectId: string, path: string) => Promise<{ deleted: boolean; path?: string; backupPath?: string }>
       listProjectTests: (projectId: string) => Promise<{ id: string; label: string }[]>
       runProjectTest: (projectId: string, commandId: string, approved: boolean) => Promise<{ approved: boolean; command?: string; exitCode?: number | null; output: string }>
+      gitStatus: (projectId: string) => Promise<GitStatusResult>
+      gitDiff: (projectId: string, path?: string, staged?: boolean) => Promise<{ exitCode: number | null; diff: string }>
+      gitLog: (projectId: string, limit?: number) => Promise<{ exitCode: number | null; commits: string[]; raw: string }>
+      runTerminalCommand: (projectId: string, command: string) => Promise<{ approved: boolean; command?: string; exitCode: number | null; output: string }>
       sanitizeProjectText: (projectId: string, text: string) => Promise<string>
-    indexProject: (projectId: string) => Promise<{ name: string; fileCount: number; files: ProjectFile[] }>
+      indexProject: (projectId: string) => Promise<{ name: string; fileCount: number; files: ProjectFile[] }>
       getWorkspaceIntelligence: (projectId: string) => Promise<WorkspaceIntelligence>
       analyzeSourceFile: (projectId: string, path: string) => Promise<SourceFileAnalysis>
       searchWorkspace: (projectId: string, options: { query: string; isRegex?: boolean; matchCase?: boolean; filePattern?: string; maxResults?: number }) => Promise<WorkspaceSearchResult>

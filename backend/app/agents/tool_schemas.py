@@ -1,5 +1,5 @@
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ReadFileInput(BaseModel):
@@ -19,7 +19,26 @@ class EditFileInput(BaseModel):
     proposed_content: str = Field(description="Complete replacement source code for the file.")
     original_content_hash: str | None = Field(
         default=None,
-        description="SHA-256 hash of the original content before edits, to detect concurrent/stale changes."
+        description="SHA-256 hash of the original content before edits, to detect concurrent/stale changes.",
+    )
+
+
+class PatchFileInput(BaseModel):
+    path: str = Field(description="Relative path of the existing project file to patch.")
+    search: str = Field(min_length=1, description="Exact existing text block to replace.")
+    replace: str = Field(description="Replacement text block.")
+    replace_all: bool = Field(default=False, description="Replace all occurrences if true; otherwise require unique match.")
+    original_content_hash: str | None = Field(
+        default=None,
+        description="SHA-256 hash of the original content before edits, to detect concurrent/stale changes.",
+    )
+
+
+class DeleteFileInput(BaseModel):
+    path: str = Field(description="Relative path of the project file to delete.")
+    original_content_hash: str | None = Field(
+        default=None,
+        description="SHA-256 hash of the original file content to detect concurrent/stale changes.",
     )
 
 
@@ -35,21 +54,76 @@ class ListDirectoryInput(BaseModel):
     depth: int = Field(default=2, ge=0, le=5, description="Directory traversal depth.")
 
 
-# Allow-listed command prefixes the agent may execute
+class GitStatusInput(BaseModel):
+    include_untracked: bool = Field(default=True, description="Include untracked files in status output.")
+
+
+class GitDiffInput(BaseModel):
+    path: str | None = Field(default=None, description="Optional relative file path to limit diff output.")
+    staged: bool = Field(default=False, description="Show staged (--cached) diff instead of working tree diff.")
+
+
+class GitLogInput(BaseModel):
+    limit: int = Field(default=10, ge=1, le=50, description="Number of recent commits to display.")
+
+
+# Allow-listed command prefixes the agent may execute safely without shell injection
 ALLOWED_COMMAND_PREFIXES = (
-    "pytest", "python -m pytest", "npm test", "npm run test",
-    "npm run build", "npm run lint", "python -m mypy",
-    "python -m ruff", "npx tsc", "python -m flake8",
+    "pytest",
+    "python -m pytest",
+    "python -m unittest",
+    "python -m py_compile",
+    "python -m mypy",
+    "python -m ruff",
+    "python -m flake8",
+    "npm test",
+    "npm run test",
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npx tsc",
+    "npx vitest",
+    "npx jest",
+    "node --test",
+    "cargo test",
+    "cargo check",
+    "go test",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
 )
+
+FORBIDDEN_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
 
 
 class RunCommandInput(BaseModel):
-    command: str = Field(description="Shell command to execute. Must match an allow-listed prefix.")
-    timeout: int = Field(default=30, ge=5, le=120, description="Max seconds to wait for the command.")
+    command: str = Field(description="Command to execute. Must match an allow-listed prefix with no shell chaining.")
+    timeout: int = Field(default=60, ge=5, le=180, description="Max seconds to wait for the command.")
+
+    @field_validator("command")
+    @classmethod
+    def validate_no_shell_metacharacters(cls, value: str) -> str:
+        if any(token in value for token in FORBIDDEN_SHELL_TOKENS):
+            raise ValueError("Shell chaining, pipes, and redirections are not permitted in agent commands.")
+        return value
 
 
 class ToolCall(BaseModel):
-    tool: Literal["read_file", "create_file", "edit_file", "search_files", "list_directory", "run_command"]
+    tool: Literal[
+        "read_file",
+        "create_file",
+        "edit_file",
+        "patch_file",
+        "delete_file",
+        "search_files",
+        "list_directory",
+        "run_command",
+        "git_status",
+        "git_diff",
+        "git_log",
+    ]
     parameters: dict[str, Any]
 
 
@@ -64,7 +138,7 @@ class ToolResult(BaseModel):
 TOOL_DEFINITIONS = [
     {
         "name": "read_file",
-        "description": "Read the content of a project file within workspace boundaries.",
+        "description": "Read the content of a project file (including staged edits) within workspace boundaries.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -77,7 +151,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "create_file",
-        "description": "Propose creating a new file with specified content.",
+        "description": "Create or stage a new file with complete, production-ready content.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -89,16 +163,43 @@ TOOL_DEFINITIONS = [
         },
     },
     {
+        "name": "patch_file",
+        "description": "Apply a targeted search-and-replace edit to an existing file without rewriting the whole file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path to modify."},
+                "search": {"type": "string", "description": "Exact existing text block to locate and replace."},
+                "replace": {"type": "string", "description": "Replacement text block."},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences instead of requiring a unique match."},
+                "original_content_hash": {"type": "string", "description": "Optional SHA-256 hash of original file."},
+            },
+            "required": ["path", "search", "replace"],
+        },
+    },
+    {
         "name": "edit_file",
-        "description": "Propose modifying an existing project file with complete replacement content.",
+        "description": "Replace the full content of an existing project file.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Relative file path to modify."},
                 "proposed_content": {"type": "string", "description": "Complete replacement content."},
-                "original_content_hash": {"type": "string", "description": "SHA-256 hash of original file."},
+                "original_content_hash": {"type": "string", "description": "Optional SHA-256 hash of original file."},
             },
             "required": ["path", "proposed_content"],
+        },
+    },
+    {
+        "name": "delete_file",
+        "description": "Propose deleting a project file within workspace boundaries.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path to delete."},
+                "original_content_hash": {"type": "string", "description": "Optional SHA-256 hash of original file."},
+            },
+            "required": ["path"],
         },
     },
     {
@@ -130,16 +231,51 @@ TOOL_DEFINITIONS = [
     {
         "name": "run_command",
         "description": (
-            "Execute a sandboxed terminal command inside the workspace to run tests, linters, or build checks. "
-            "Only allow-listed commands are permitted: pytest, npm test, npm run build, npm run lint, mypy, ruff, tsc, flake8."
+            "Execute an allow-listed test, build, lint, or git inspection command inside the workspace. "
+            "Permitted prefixes: pytest, python -m pytest/unittest/py_compile/mypy/ruff/flake8, "
+            "npm test, npm run build/lint/typecheck, npx tsc/vitest/jest, node --test, cargo test/check, go test, git status/diff/log/branch/show."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command to execute (allow-listed prefix required)."},
-                "timeout": {"type": "integer", "description": "Timeout in seconds (5-120)."},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (5-180)."},
             },
             "required": ["command"],
+        },
+    },
+    {
+        "name": "git_status",
+        "description": "Inspect Git branch and modified/untracked files in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_untracked": {"type": "boolean", "description": "Include untracked files."},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "git_diff",
+        "description": "Inspect Git diff for the workspace or a specific file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Optional relative file path."},
+                "staged": {"type": "boolean", "description": "Inspect staged changes if true."},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "git_log",
+        "description": "Inspect recent Git commit history in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Number of commits (1-50)."},
+            },
+            "required": [],
         },
     },
 ]

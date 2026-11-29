@@ -18,9 +18,10 @@ from .schemas import (
     ProjectTestExplanationRequest, RepositoryIndexRequest,
     WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
     CodingTaskCreate, CodingTaskPlanRequest, CodingTaskStepRequest, CodingTaskApprovalRequest,
-    CodingTaskRollbackRequest, CodingTaskOut, CodingTaskEventOut, CheckpointOut,
+    CodingTaskRollbackRequest, CodingTaskReviewRequest, ProjectDiffReviewRequest,
+    CodingTaskOut, CodingTaskEventOut, CheckpointOut,
 )
-from .agents.orchestrator import CodingAgentOrchestrator
+from .agents.orchestrator import CodingAgentOrchestrator, review_diff_with_ai
 from .workspace.checkpoint_manager import StaleFileError, RollbackError
 from .assistant import (
     _contains_sensitive_project_value, generate_agent_response,
@@ -791,6 +792,8 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
                 mode=payload.mode or settings.ai_default_mode,
                 provider=payload.provider,
                 model=payload.model,
+                auto_apply=payload.auto_apply,
+                workspace_summary=payload.workspace_summary or "",
                 on_event=collect,
             )
 
@@ -854,4 +857,38 @@ def cancel_coding_task(task_id: int, request: Request, db: Session = Depends(get
     except ValueError as error:
         raise HTTPException(404, str(error))
     return serialize_coding_task(task)
+
+
+@app.post("/api/coding-tasks/{task_id}/review")
+async def review_coding_task(task_id: int, payload: CodingTaskReviewRequest, request: Request, db: Session = Depends(get_db)):
+    require_local_agent_tools(request)
+    orchestrator = CodingAgentOrchestrator(db)
+    try:
+        return await orchestrator.review_task_proposals(
+            task_id,
+            mode=payload.mode or settings.ai_default_mode,
+            provider=payload.provider,
+            model=payload.model,
+        )
+    except ValueError as error:
+        raise HTTPException(404, str(error))
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error))
+
+
+@app.post("/api/projects/review-diff")
+async def review_project_diff(payload: ProjectDiffReviewRequest, request: Request):
+    require_local_agent_tools(request)
+    if _contains_sensitive_project_value(payload.diff):
+        raise HTTPException(422, "Diff contains sensitive credentials or secrets.")
+    try:
+        return await review_diff_with_ai(
+            payload.diff,
+            goal=payload.goal,
+            mode=payload.mode or settings.ai_default_mode,
+            provider=payload.provider,
+            model=payload.model,
+        )
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error))
 

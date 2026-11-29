@@ -1,7 +1,10 @@
+import os
 from pathlib import Path
-from typing import Any
-import subprocess
 import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -15,20 +18,72 @@ from app.workspace.file_operations import (
     search_workspace_files,
 )
 from .tool_schemas import (
+    ALLOWED_COMMAND_PREFIXES,
     CreateFileInput,
+    DeleteFileInput,
     EditFileInput,
+    GitDiffInput,
+    GitLogInput,
+    GitStatusInput,
     ListDirectoryInput,
+    PatchFileInput,
     ReadFileInput,
+    RunCommandInput,
     SearchFilesInput,
     ToolResult,
 )
+
+_SAFE_ENV_KEYS = {
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "VIRTUAL_ENV",
+    "NODE_ENV",
+    "DISABLE_SQLALCHEMY_CEXT_RUNTIME",
+    "LANG",
+    "LC_ALL",
+}
+
+
+def _safe_subprocess_env() -> dict[str, str]:
+    """Return a minimal environment excluding API keys, tokens, and Nova secrets."""
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if upper in _SAFE_ENV_KEYS and not any(
+            marker in upper for marker in ("SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY")
+        ):
+            env[key] = val
+    return env
+
+
+def _is_allowlisted_command(cmd: str) -> bool:
+    return any(cmd == prefix or cmd.startswith(prefix + " ") for prefix in ALLOWED_COMMAND_PREFIXES)
 
 
 class ToolRegistry:
     """Provider-independent structured tool execution registry."""
 
-    def __init__(self, workspace_root: str):
+    def __init__(
+        self,
+        workspace_root: str,
+        proposals_overlay: dict[str, dict[str, Any]] | None = None,
+    ):
         self.workspace_root = workspace_root
+        self.proposals_overlay = proposals_overlay if proposals_overlay is not None else {}
 
     def execute(self, tool_name: str, parameters: dict[str, Any]) -> ToolResult:
         """Validate and execute a tool call within workspace boundaries."""
@@ -36,9 +91,14 @@ class ToolRegistry:
             "read_file": self._execute_read_file,
             "create_file": self._execute_create_file,
             "edit_file": self._execute_edit_file,
+            "patch_file": self._execute_patch_file,
+            "delete_file": self._execute_delete_file,
             "search_files": self._execute_search_files,
             "list_directory": self._execute_list_directory,
             "run_command": self._execute_run_command,
+            "git_status": self._execute_git_status,
+            "git_diff": self._execute_git_diff,
+            "git_log": self._execute_git_log,
         }
 
         handler = dispatch.get(tool_name)
@@ -67,8 +127,66 @@ class ToolRegistry:
                 error=str(err),
             )
 
+    def _normalize_rel(self, rel_path: str) -> str:
+        return rel_path.replace("\\", "/").strip().lstrip("./")
+
+    def _read_disk_or_overlay(self, rel_path: str, allow_missing: bool = False) -> tuple[str, str, bool]:
+        """Return (disk_original_content, current_effective_content, exists_on_disk)."""
+        norm = self._normalize_rel(rel_path)
+        target = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
+        exists_on_disk = target.exists() and target.is_file()
+        disk_content = ""
+        if exists_on_disk:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                disk_content = f.read()
+        elif not allow_missing and norm not in self.proposals_overlay:
+            raise FileNotFoundError(f"File '{norm}' does not exist in workspace.")
+
+        staged = self.proposals_overlay.get(norm)
+        if staged:
+            if staged.get("action") == "delete":
+                return disk_content, "", exists_on_disk
+            return staged.get("original_content", disk_content), staged.get("proposed_content", disk_content), exists_on_disk
+
+        return disk_content, disk_content, exists_on_disk
+
     def _execute_read_file(self, params: dict[str, Any]) -> ToolResult:
         validated = ReadFileInput.model_validate(params)
+        norm = self._normalize_rel(validated.path)
+        staged = self.proposals_overlay.get(norm)
+        if staged is not None:
+            # Validate boundary even when reading from overlay
+            resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
+            if staged.get("action") == "delete":
+                return ToolResult(
+                    tool="read_file",
+                    status="error",
+                    output=None,
+                    error=f"File '{norm}' is staged for deletion.",
+                    affected_paths=[norm],
+                )
+            content = staged.get("proposed_content", "")
+            lines = content.splitlines(keepends=True)
+            total_lines = len(lines)
+            start = max(1, validated.line_start) if validated.line_start else 1
+            count = validated.line_count if validated.line_count is not None else total_lines
+            sliced = lines[start - 1 : start - 1 + count]
+            return ToolResult(
+                tool="read_file",
+                status="success",
+                output={
+                    "path": norm,
+                    "content": "".join(sliced),
+                    "total_lines": total_lines,
+                    "line_start": start,
+                    "line_count": len(sliced),
+                    "truncated": len(sliced) < total_lines,
+                    "contains_sensitive_data": False,
+                    "staged": True,
+                },
+                affected_paths=[norm],
+            )
+
         data = read_workspace_file(
             self.workspace_root,
             validated.path,
@@ -84,15 +202,18 @@ class ToolRegistry:
 
     def _execute_create_file(self, params: dict[str, Any]) -> ToolResult:
         validated = CreateFileInput.model_validate(params)
-        target = resolve_safe_workspace_path(self.workspace_root, validated.path, allow_create=True)
+        norm = self._normalize_rel(validated.path)
+        target = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
 
-        if target.exists() and not validated.overwrite:
+        exists_on_disk = target.exists()
+        staged = self.proposals_overlay.get(norm)
+        if (exists_on_disk or (staged and staged.get("action") != "delete")) and not validated.overwrite:
             return ToolResult(
                 tool="create_file",
                 status="error",
                 output=None,
-                error=f"File '{validated.path}' already exists. Specify overwrite=true to replace.",
-                affected_paths=[validated.path],
+                error=f"File '{norm}' already exists. Specify overwrite=true or use edit_file/patch_file.",
+                affected_paths=[norm],
             )
 
         sanitized, has_sensitive = sanitize_text_content(validated.content)
@@ -102,54 +223,65 @@ class ToolRegistry:
                 status="error",
                 output=None,
                 error="Proposed content contains sensitive credentials, keys or tokens.",
-                affected_paths=[validated.path],
+                affected_paths=[norm],
             )
 
-        diff = compute_unified_diff("", sanitized, validated.path)
+        orig_content = ""
+        orig_hash = ""
+        action = "create"
+        if exists_on_disk and target.is_file():
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                orig_content = f.read()
+            orig_hash = content_hash(orig_content)
+            action = "edit"
+
+        diff = compute_unified_diff(orig_content, sanitized, norm)
         proposal = {
-            "path": validated.path.replace("\\", "/"),
-            "action": "create",
-            "original_content": "",
+            "path": norm,
+            "action": action,
+            "overwrite": validated.overwrite,
+            "original_content": orig_content,
             "proposed_content": sanitized,
             "unified_diff": diff["unified_diff"],
             "additions": diff["additions"],
             "deletions": diff["deletions"],
-            "original_hash": "",
+            "original_hash": orig_hash,
             "proposed_hash": diff["proposed_hash"],
-            "summary": f"Create {validated.path} ({diff['additions']} lines)",
+            "summary": f"{'Overwrite' if action == 'edit' else 'Create'} {norm} (+{diff['additions']}, -{diff['deletions']})",
         }
 
         return ToolResult(
             tool="create_file",
             status="success",
             output=proposal,
-            affected_paths=[proposal["path"]],
+            affected_paths=[norm],
         )
 
     def _execute_edit_file(self, params: dict[str, Any]) -> ToolResult:
         validated = EditFileInput.model_validate(params)
-        target = resolve_safe_workspace_path(self.workspace_root, validated.path, allow_create=False)
+        norm = self._normalize_rel(validated.path)
+        disk_original, current_effective, exists_on_disk = self._read_disk_or_overlay(norm, allow_missing=False)
 
-        if not target.is_file():
+        if exists_on_disk:
+            target = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=False)
+            if not target.is_file():
+                return ToolResult(
+                    tool="edit_file",
+                    status="error",
+                    output=None,
+                    error=f"'{norm}' is not a regular file.",
+                    affected_paths=[norm],
+                )
+
+        curr_disk_hash = content_hash(disk_original) if exists_on_disk else ""
+        curr_effective_hash = content_hash(current_effective)
+        if validated.original_content_hash and validated.original_content_hash not in (curr_disk_hash, curr_effective_hash):
             return ToolResult(
                 tool="edit_file",
                 status="error",
                 output=None,
-                error=f"'{validated.path}' is not a regular file.",
-                affected_paths=[validated.path],
-            )
-
-        with open(target, "r", encoding="utf-8", errors="replace") as f:
-            original_content = f.read()
-
-        curr_hash = content_hash(original_content)
-        if validated.original_content_hash and validated.original_content_hash != curr_hash:
-            return ToolResult(
-                tool="edit_file",
-                status="error",
-                output=None,
-                error=f"Stale content detected for '{validated.path}'. File has changed since last read.",
-                affected_paths=[validated.path],
+                error=f"Stale content detected for '{norm}'. File has changed since last read.",
+                affected_paths=[norm],
             )
 
         sanitized, has_sensitive = sanitize_text_content(validated.proposed_content)
@@ -159,28 +291,151 @@ class ToolRegistry:
                 status="error",
                 output=None,
                 error="Proposed content contains sensitive credentials, keys or tokens.",
-                affected_paths=[validated.path],
+                affected_paths=[norm],
             )
 
-        diff = compute_unified_diff(original_content, sanitized, validated.path)
+        action = "edit" if exists_on_disk else "create"
+        diff = compute_unified_diff(disk_original, sanitized, norm)
         proposal = {
-            "path": validated.path.replace("\\", "/"),
-            "action": "edit",
-            "original_content": original_content,
+            "path": norm,
+            "action": action,
+            "original_content": disk_original,
             "proposed_content": sanitized,
             "unified_diff": diff["unified_diff"],
             "additions": diff["additions"],
             "deletions": diff["deletions"],
-            "original_hash": curr_hash,
+            "original_hash": curr_disk_hash,
             "proposed_hash": diff["proposed_hash"],
-            "summary": f"Modify {validated.path} (+{diff['additions']}, -{diff['deletions']})",
+            "summary": f"Modify {norm} (+{diff['additions']}, -{diff['deletions']})",
         }
 
         return ToolResult(
             tool="edit_file",
             status="success",
             output=proposal,
-            affected_paths=[proposal["path"]],
+            affected_paths=[norm],
+        )
+
+    def _execute_patch_file(self, params: dict[str, Any]) -> ToolResult:
+        validated = PatchFileInput.model_validate(params)
+        norm = self._normalize_rel(validated.path)
+        disk_original, current_effective, exists_on_disk = self._read_disk_or_overlay(norm, allow_missing=False)
+
+        curr_disk_hash = content_hash(disk_original) if exists_on_disk else ""
+        curr_effective_hash = content_hash(current_effective)
+        if validated.original_content_hash and validated.original_content_hash not in (curr_disk_hash, curr_effective_hash):
+            return ToolResult(
+                tool="patch_file",
+                status="error",
+                output=None,
+                error=f"Stale content detected for '{norm}'. File has changed since last read.",
+                affected_paths=[norm],
+            )
+
+        occurrences = current_effective.count(validated.search)
+        if occurrences == 0:
+            return ToolResult(
+                tool="patch_file",
+                status="error",
+                output=None,
+                error=f"Search block not found in '{norm}'. Read the file again and provide exact matching text.",
+                affected_paths=[norm],
+            )
+        if occurrences > 1 and not validated.replace_all:
+            return ToolResult(
+                tool="patch_file",
+                status="error",
+                output=None,
+                error=(
+                    f"Search block matched {occurrences} locations in '{norm}'. "
+                    "Provide more surrounding context or set replace_all=true."
+                ),
+                affected_paths=[norm],
+            )
+
+        updated = (
+            current_effective.replace(validated.search, validated.replace)
+            if validated.replace_all
+            else current_effective.replace(validated.search, validated.replace, 1)
+        )
+
+        sanitized, has_sensitive = sanitize_text_content(updated)
+        if has_sensitive:
+            return ToolResult(
+                tool="patch_file",
+                status="error",
+                output=None,
+                error="Proposed patch contains sensitive credentials, keys or tokens.",
+                affected_paths=[norm],
+            )
+
+        action = "edit" if exists_on_disk else "create"
+        diff = compute_unified_diff(disk_original, sanitized, norm)
+        proposal = {
+            "path": norm,
+            "action": action,
+            "original_content": disk_original,
+            "proposed_content": sanitized,
+            "unified_diff": diff["unified_diff"],
+            "additions": diff["additions"],
+            "deletions": diff["deletions"],
+            "original_hash": curr_disk_hash,
+            "proposed_hash": diff["proposed_hash"],
+            "summary": f"Patch {norm} (+{diff['additions']}, -{diff['deletions']})",
+        }
+
+        return ToolResult(
+            tool="patch_file",
+            status="success",
+            output=proposal,
+            affected_paths=[norm],
+        )
+
+    def _execute_delete_file(self, params: dict[str, Any]) -> ToolResult:
+        validated = DeleteFileInput.model_validate(params)
+        norm = self._normalize_rel(validated.path)
+        target = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=False)
+        if not target.is_file():
+            return ToolResult(
+                tool="delete_file",
+                status="error",
+                output=None,
+                error=f"'{norm}' is not a regular file.",
+                affected_paths=[norm],
+            )
+
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            original_content = f.read()
+
+        curr_hash = content_hash(original_content)
+        if validated.original_content_hash and validated.original_content_hash != curr_hash:
+            return ToolResult(
+                tool="delete_file",
+                status="error",
+                output=None,
+                error=f"Stale content detected for '{norm}'. File has changed since last read.",
+                affected_paths=[norm],
+            )
+
+        diff = compute_unified_diff(original_content, "", norm)
+        proposal = {
+            "path": norm,
+            "action": "delete",
+            "original_content": original_content,
+            "proposed_content": "",
+            "unified_diff": diff["unified_diff"],
+            "additions": diff["additions"],
+            "deletions": diff["deletions"],
+            "original_hash": curr_hash,
+            "proposed_hash": "",
+            "summary": f"Delete {norm} (-{diff['deletions']} lines)",
+        }
+
+        return ToolResult(
+            tool="delete_file",
+            status="success",
+            output=proposal,
+            affected_paths=[norm],
         )
 
     def _execute_search_files(self, params: dict[str, Any]) -> ToolResult:
@@ -213,11 +468,32 @@ class ToolRegistry:
             affected_paths=[e["path"] for e in data["entries"]],
         )
 
+    def _run_subprocess(self, args: list[str], timeout: int) -> tuple[int, str]:
+        executable = args[0]
+        if executable in ("python", "python3"):
+            resolved = sys.executable or shutil.which(executable)
+        else:
+            resolved = shutil.which(executable)
+        if not resolved:
+            raise FileNotFoundError(f"Executable '{executable}' was not found on PATH.")
+
+        result = subprocess.run(
+            [resolved, *args[1:]],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=self.workspace_root,
+            env=_safe_subprocess_env(),
+            shell=False,
+        )
+        combined = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
+        sanitized, _ = sanitize_text_content(combined.strip())
+        return result.returncode, sanitized[:12000]
+
     def _execute_run_command(self, params: dict[str, Any]) -> ToolResult:
-        from .tool_schemas import RunCommandInput, ALLOWED_COMMAND_PREFIXES
         validated = RunCommandInput.model_validate(params)
         cmd = validated.command.strip()
-        if not any(cmd.startswith(prefix) for prefix in ALLOWED_COMMAND_PREFIXES):
+        if not _is_allowlisted_command(cmd):
             return ToolResult(
                 tool="run_command",
                 status="error",
@@ -228,19 +504,17 @@ class ToolRegistry:
                 ),
             )
         try:
-            result = subprocess.run(
-                shlex.split(cmd),
-                capture_output=True,
-                text=True,
-                timeout=validated.timeout,
-                cwd=self.workspace_root,
-            )
-            output = (result.stdout + result.stderr).strip()
+            parts = shlex.split(cmd, posix=(os.name != "nt"))
+            if os.name == "nt":
+                parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in parts]
+            if not parts:
+                raise ValueError("Empty command.")
+            returncode, output = self._run_subprocess(parts, validated.timeout)
             return ToolResult(
                 tool="run_command",
-                status="success" if result.returncode == 0 else "error",
-                output={"command": cmd, "returncode": result.returncode, "output": output[:8000]},
-                error=None if result.returncode == 0 else f"Command exited with code {result.returncode}",
+                status="success" if returncode == 0 else "error",
+                output={"command": cmd, "returncode": returncode, "output": output},
+                error=None if returncode == 0 else f"Command exited with code {returncode}: {output[:400]}",
             )
         except subprocess.TimeoutExpired:
             return ToolResult(
@@ -249,10 +523,56 @@ class ToolRegistry:
                 output=None,
                 error=f"Command '{cmd}' timed out after {validated.timeout}s.",
             )
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, FileNotFoundError) as err:
             return ToolResult(
                 tool="run_command",
                 status="error",
                 output=None,
                 error=str(err),
             )
+
+    def _execute_git_status(self, params: dict[str, Any]) -> ToolResult:
+        validated = GitStatusInput.model_validate(params)
+        args = ["git", "status", "--porcelain=v1", "-b"]
+        if not validated.include_untracked:
+            args.append("--untracked-files=no")
+        try:
+            returncode, output = self._run_subprocess(args, timeout=15)
+            if returncode != 0:
+                return ToolResult(tool="git_status", status="error", output=output, error=output or "Git status failed.")
+            return ToolResult(tool="git_status", status="success", output={"status": output})
+        except (OSError, FileNotFoundError, subprocess.TimeoutExpired) as err:
+            return ToolResult(tool="git_status", status="error", output=None, error=str(err))
+
+    def _execute_git_diff(self, params: dict[str, Any]) -> ToolResult:
+        validated = GitDiffInput.model_validate(params)
+        args = ["git", "diff"]
+        if validated.staged:
+            args.append("--cached")
+        if validated.path:
+            norm = self._normalize_rel(validated.path)
+            resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
+            args.extend(["--", norm])
+        try:
+            returncode, output = self._run_subprocess(args, timeout=20)
+            if returncode != 0:
+                return ToolResult(tool="git_diff", status="error", output=output, error=output or "Git diff failed.")
+            return ToolResult(
+                tool="git_diff",
+                status="success",
+                output={"diff": output or "(no changes)"},
+                affected_paths=[validated.path] if validated.path else [],
+            )
+        except (OSError, FileNotFoundError, subprocess.TimeoutExpired) as err:
+            return ToolResult(tool="git_diff", status="error", output=None, error=str(err))
+
+    def _execute_git_log(self, params: dict[str, Any]) -> ToolResult:
+        validated = GitLogInput.model_validate(params)
+        args = ["git", "log", f"-n{validated.limit}", "--oneline"]
+        try:
+            returncode, output = self._run_subprocess(args, timeout=15)
+            if returncode != 0:
+                return ToolResult(tool="git_log", status="error", output=output, error=output or "Git log failed.")
+            return ToolResult(tool="git_log", status="success", output={"commits": output.splitlines()})
+        except (OSError, FileNotFoundError, subprocess.TimeoutExpired) as err:
+            return ToolResult(tool="git_log", status="error", output=None, error=str(err))

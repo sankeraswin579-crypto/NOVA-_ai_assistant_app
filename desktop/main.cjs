@@ -57,12 +57,12 @@ ipcMain.handle('nova:choose-project', async event => {
   const project = await projectAccess.scanProject(projectRoot)
   selectedProjectRoot = projectRoot
   selectedProjectId = crypto.randomUUID()
-  return { ...project, id: selectedProjectId }
+  return { ...project, id: selectedProjectId, rootPath: projectRoot }
 })
 
 ipcMain.handle('nova:refresh-project', async (event, projectId) => {
   const projectRoot = guardProjectAction(event, projectId)
-  return { ...await projectAccess.scanProject(projectRoot), id: projectId }
+  return { ...await projectAccess.scanProject(projectRoot), id: projectId, rootPath: projectRoot }
 })
 
 ipcMain.handle('nova:read-project-files', async (event, projectId, paths) => {
@@ -147,6 +147,140 @@ ipcMain.handle('nova:apply-project-change', async (event, projectId, change, app
   const backupRoot = path.join(app.getPath('userData'), 'project-backups')
   const applied = await projectAccess.applyApprovedChange(projectRoot, backupRoot, change, approved)
   return { applied: true, ...applied }
+})
+
+ipcMain.handle('nova:read-editor-file', async (event, projectId, relativePath) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  return projectAccess.readEditorFile(projectRoot, relativePath)
+})
+
+ipcMain.handle('nova:save-editor-file', async (event, projectId, change) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  await projectAccess.validateProposedChange(projectRoot, change)
+  assertProjectId(selectedProjectId, projectId)
+  const backupRoot = path.join(app.getPath('userData'), 'project-backups')
+  const applied = await projectAccess.applyApprovedChange(projectRoot, backupRoot, change, true)
+  return { saved: true, ...applied }
+})
+
+ipcMain.handle('nova:create-project-file', async (event, projectId, relativePath, content) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const created = await projectAccess.createProjectFile(projectRoot, relativePath, content || '')
+  return { created: true, ...created }
+})
+
+ipcMain.handle('nova:delete-project-file', async (event, projectId, relativePath) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Back up and delete'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Delete ${relativePath} from this project?`,
+    detail: 'Nova will save a backup under user data before deleting the file.',
+  })
+  if (confirmation.response !== 1) return { deleted: false }
+  assertProjectId(selectedProjectId, projectId)
+  const backupRoot = path.join(app.getPath('userData'), 'project-backups')
+  return projectAccess.deleteProjectFile(projectRoot, backupRoot, relativePath, true)
+})
+
+function runWorkspaceSpawn(projectRoot, executable, args, { timeoutMs = 15000, maxBytes = 512000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const windows = process.platform === 'win32'
+    const resolvedExe = windows && (executable === 'npm' || executable === 'npx') ? `${executable}.cmd` : executable
+    const child = spawn(resolvedExe, args, {
+      cwd: projectRoot,
+      windowsHide: true,
+      shell: false,
+      env: projectAccess.testEnvironment(process.env),
+    })
+    let output = ''
+    let settled = false
+    let truncated = false
+    const terminate = () => {
+      if (windows && child.pid) {
+        const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.on('error', () => child.kill())
+      } else {
+        child.kill()
+      }
+    }
+    const append = chunk => {
+      if (truncated) return
+      output += chunk.toString()
+      if (output.length > maxBytes) {
+        output = `${output.slice(0, maxBytes)}\n[Output truncated at ${Math.round(maxBytes / 1024)} KB.]`
+        truncated = true
+        terminate()
+      }
+    }
+    const timer = setTimeout(() => {
+      append(`\n[Command timed out after ${Math.round(timeoutMs / 1000)}s.]`)
+      terminate()
+    }, timeoutMs)
+    child.stdout.on('data', append)
+    child.stderr.on('data', append)
+    child.on('error', err => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('close', code => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ exitCode: code, output: projectAccess.sanitizeContent(output).content })
+    })
+  })
+}
+
+ipcMain.handle('nova:git-status', async (event, projectId) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const res = await runWorkspaceSpawn(projectRoot, 'git', ['status', '--porcelain=v1', '-b'], { timeoutMs: 15000 })
+  if (res.exitCode !== 0) {
+    return { isRepo: false, branch: '', files: [], raw: res.output }
+  }
+  return { isRepo: true, ...projectAccess.parseGitStatusOutput(res.output), raw: res.output }
+})
+
+ipcMain.handle('nova:git-diff', async (event, projectId, filePath, staged) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const args = ['diff']
+  if (staged) args.push('--cached')
+  if (typeof filePath === 'string' && filePath.trim()) {
+    projectAccess.resolveProjectPath(projectRoot, filePath.trim())
+    args.push('--', filePath.trim())
+  }
+  const res = await runWorkspaceSpawn(projectRoot, 'git', args, { timeoutMs: 20000 })
+  return { exitCode: res.exitCode, diff: res.output }
+})
+
+ipcMain.handle('nova:git-log', async (event, projectId, limit = 15) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const count = Math.max(1, Math.min(50, Number(limit) || 15))
+  const res = await runWorkspaceSpawn(projectRoot, 'git', ['log', `-n${count}`, '--oneline'], { timeoutMs: 15000 })
+  return { exitCode: res.exitCode, commits: res.exitCode === 0 ? res.output.split(/\r?\n/).filter(Boolean) : [], raw: res.output }
+})
+
+ipcMain.handle('nova:run-terminal-command', async (event, projectId, commandString) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const parsed = projectAccess.splitCommandArgs(commandString)
+  if (!parsed.isReadOnly) {
+    const confirmation = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      buttons: ['Cancel', 'Run in workspace'],
+      defaultId: 0,
+      cancelId: 0,
+      message: `Run command in ${path.basename(projectRoot)}?`,
+      detail: `${commandString.trim()}\n\nCommands execute locally inside the selected workspace with a minimal environment.`,
+    })
+    if (confirmation.response !== 1) return { approved: false, exitCode: null, output: '' }
+    assertProjectId(selectedProjectId, projectId)
+  }
+  const res = await runWorkspaceSpawn(projectRoot, parsed.executable, parsed.args, { timeoutMs: 120000 })
+  return { approved: true, command: commandString.trim(), exitCode: res.exitCode, output: res.output }
 })
 
 ipcMain.handle('nova:list-project-tests', async (event, projectId) => {

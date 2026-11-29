@@ -9,7 +9,7 @@ import CodingAgentPanel from './CodingAgentPanel'
 type Note = { id: number; title: string; content: string; updated_at: string }
 type Conversation = { id: number; title: string; created_at: string; messages?: { role: string; content: string }[] }
 type Message = { role: 'user' | 'assistant'; content: string }
-type ProjectSelection = { id: string; name: string; files: string[] }
+type ProjectSelection = { id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence }
 type AutoBot = { id: string; name: string; role: string; description: string; color: string }
 type AIProvider = 'ollama' | 'gemini' | 'openai' | 'groq' | 'anthropic'
 type AIMode = 'local-only' | 'local-first' | 'cloud-first'
@@ -103,6 +103,7 @@ export default function App() {
   const [projectSelection, setProjectSelection] = useState<ProjectSelection | null>(null)
   const [selectedProjectPaths, setSelectedProjectPaths] = useState<string[]>([])
   const [projectContext, setProjectContext] = useState<{ name: string; paths: string[] } | null>(null)
+  const [pendingAgentPrompt, setPendingAgentPrompt] = useState('')
   const [aiMode, setAiMode] = useState<AIMode>(() => {
     const saved = localStorage.getItem('nova-ai-mode')
     return saved === 'local-first' || saved === 'cloud-first' ? saved : 'local-only'
@@ -473,7 +474,7 @@ export default function App() {
         </div>}
         <div className="composer-wrap">{projectContext&&<div className="project-context-chip"><FolderOpen size={14}/><span><strong>{projectContext.name}</strong> · {projectContext.paths.length} files selected · relevant retrieval</span><button title="Remove project context" onClick={()=>setProjectContext(null)}><X size={14}/></button></div>}<div className="composer"><button className="composer-plus" title="Import a document" onClick={()=>document.getElementById('chat-file')?.click()}><Plus size={18}/></button><button className="composer-plus" title="Choose local project" onClick={()=>void chooseProject()}><FolderOpen size={17}/></button><input id="chat-input" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void sendMessage()}}} placeholder="Ask Nova anything..." /><input id="chat-file" type="file" accept=".txt,.pdf,.docx" hidden onChange={e=>void importDocument(e.target.files?.[0])}/><span className="composer-mode" title={activeAI || aiMode}><span className={aiMode==='local-only'?'local-dot':'cloud-dot'}/>{aiMode==='local-only'?'Local-only':aiMode==='local-first'?'Local-first':'Cloud-first'}<ChevronDown size={13}/></span><button className="send-button" disabled={!input.trim()||busy} onClick={()=>void sendMessage()}><Send size={16}/></button></div><div className="composer-foot"><span><span className="tiny-lock">◇</span> {projectContext?'Project context stays local':'Local-only mode blocks all cloud AI requests'}</span><span>Enter to send <kbd>↵</kbd></span></div></div>
       </section>}
-      {view==='project'&&<ProjectWorkspace project={projectSelection} selectedPaths={selectedProjectPaths} onChooseProject={()=>void chooseProject()} onAttachToChat={attachProject} onRefresh={refreshProject} onTogglePath={toggleProjectPath}/>}
+      {view==='project'&&<ProjectWorkspace project={projectSelection} selectedPaths={selectedProjectPaths} onChooseProject={()=>void chooseProject()} onAttachToChat={attachProject} onRefresh={refreshProject} onTogglePath={toggleProjectPath} onSendToCodingAgent={(prompt)=>{setPendingAgentPrompt(prompt);setView('agents');setAgentTab('coder')}}/>}
       {view==='agents' && (
         <section className="content-view agent-view-container">
           <div className="agent-subnav">
@@ -490,7 +491,16 @@ export default function App() {
               <Users size={14} /> Multi-Agent Command Center
             </button>
           </div>
-          {agentTab === 'coder' && <CodingAgentPanel apiBase={apiUrl} />}
+          {agentTab === 'coder' && (
+            <CodingAgentPanel
+              apiBase={apiUrl}
+              project={projectSelection}
+              onChooseProject={() => void chooseProject()}
+              onRefreshProject={refreshProject}
+              initialTask={pendingAgentPrompt}
+              onClearInitialTask={() => setPendingAgentPrompt('')}
+            />
+          )}
           {agentTab === 'command' && (
             <AgentCommandCenter
               project={projectSelection}

@@ -197,3 +197,47 @@ test('repository index collection reads supported files, redacts secrets, and ca
     await assert.rejects(access.collectIndexFiles(root, 'not-a-list'), /Invalid project file list/)
   })
 })
+
+test('editor file create, read, and delete enforce workspace safety and backups', async () => {
+  await withProject(async root => {
+    const backupRoot = path.join(root, 'backups')
+    await access.createProjectFile(root, 'src/hello.ts', 'export const hello = "world"\n')
+    const loaded = await access.readEditorFile(root, 'src/hello.ts')
+    assert.equal(loaded.content, 'export const hello = "world"\n')
+
+    await assert.rejects(access.createProjectFile(root, 'src/hello.ts', 'dup'), /EEXIST/)
+    await assert.rejects(access.createProjectFile(root, 'src/leak.ts', 'API_KEY="secret-value-123"'), /sensitive/)
+    await assert.rejects(access.createProjectFile(root, '../escape.ts', 'bad'), /traversal/)
+
+    await assert.rejects(access.deleteProjectFile(root, backupRoot, 'src/hello.ts', false), /explicit approval/)
+    const deleted = await access.deleteProjectFile(root, backupRoot, 'src/hello.ts', true)
+    assert.equal(deleted.deleted, true)
+    assert.equal(await fs.readFile(deleted.backupPath, 'utf8'), 'export const hello = "world"\n')
+    await assert.rejects(fs.stat(path.join(root, 'src/hello.ts')))
+  })
+})
+
+test('terminal command parser enforces allowlist, read-only classification, and blocks shell injection', () => {
+  const ro = access.splitCommandArgs('git status --short')
+  assert.equal(ro.binary, 'git')
+  assert.equal(ro.isReadOnly, true)
+  assert.deepEqual(ro.args, ['status', '--short'])
+
+  const rw = access.splitCommandArgs('powershell -Command "Get-Date"')
+  assert.equal(rw.binary, 'powershell')
+  assert.equal(rw.isReadOnly, false)
+  assert.deepEqual(rw.args, ['-Command', 'Get-Date'])
+
+  assert.throws(() => access.splitCommandArgs('git status && rm -rf /'), /not permitted/)
+  assert.throws(() => access.splitCommandArgs('pytest | findstr fail'), /not permitted/)
+  assert.throws(() => access.splitCommandArgs('curl https://evil.example'), /not permitted/)
+})
+
+test('parses git status porcelain output into branch and file entries', () => {
+  const parsed = access.parseGitStatusOutput('## main...origin/main\n M src/App.tsx\n?? src/New.tsx\n')
+  assert.equal(parsed.branch, 'main...origin/main')
+  assert.deepEqual(parsed.files, [
+    { path: 'src/App.tsx', indexStatus: ' ', worktreeStatus: 'M', status: 'M' },
+    { path: 'src/New.tsx', indexStatus: '?', worktreeStatus: '?', status: '??' },
+  ])
+})

@@ -209,7 +209,21 @@ class CodingTaskPlanRequest(BaseModel):
     model: str | None = Field(default=None, min_length=1, max_length=160)
 
 class CodingTaskStepRequest(BaseModel):
-    max_iterations: int = Field(default=10, ge=1, le=30)
+    max_iterations: int = Field(default=12, ge=1, le=30)
+    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=160)
+    auto_apply: bool = False
+    workspace_summary: str = Field(default="", max_length=20000)
+
+class CodingTaskReviewRequest(BaseModel):
+    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=160)
+
+class ProjectDiffReviewRequest(BaseModel):
+    diff: str = Field(min_length=1, max_length=80000)
+    goal: str = Field(default="Review workspace changes", max_length=4000)
     mode: Literal["local-only", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
