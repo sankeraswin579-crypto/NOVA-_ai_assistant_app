@@ -31,10 +31,10 @@ if (!(Test-Path "node_modules")) {
     }
 }
 
-$backendExe = Join-Path $root "backend\dist\nova-api.exe"
+$backendExe = Join-Path $root "backend\dist\nova-api\nova-api.exe"
 
 if (!(Test-Path $backendExe)) {
-    throw "Missing backend\dist\nova-api.exe. Run .\scripts\build-backend.ps1 first."
+    throw "Missing backend\dist\nova-api\nova-api.exe. Run .\scripts\build-backend.ps1 first."
 }
 
 npm run dist

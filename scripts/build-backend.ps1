@@ -21,13 +21,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "Backend dependency installation failed."
 }
 
-& $python -m PyInstaller --noconfirm --clean --onefile --name nova-api --collect-all fastapi --collect-all sqlalchemy --collect-all pydantic_settings --collect-all uvicorn --hidden-import multipart launcher.py
+& $python -m PyInstaller --noconfirm --clean nova-api.spec
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller backend build failed."
 }
 
-if (!(Test-Path ".\dist\nova-api.exe")) {
+if (!(Test-Path ".\dist\nova-api\nova-api.exe")) {
     throw "Backend executable was not created."
 }
 
-Write-Host "Backend executable created successfully: backend\dist\nova-api.exe"
+Write-Host "Backend executable created successfully: backend\dist\nova-api\nova-api.exe"
