@@ -33,7 +33,7 @@ def _gemini_retry_delay(attempt: int) -> float:
 
 
 ProviderName = Literal["ollama", "gemini", "openai", "groq", "anthropic"]
-RoutingMode = Literal["local-only", "local-first", "cloud-first"]
+RoutingMode = Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"]
 
 
 class AIEngineError(RuntimeError):
@@ -114,7 +114,15 @@ def _provider_order(mode: RoutingMode, preferred: ProviderName | None) -> list[P
         if preferred and preferred != "ollama":
             raise AIEngineError("Local-only mode only allows the local Ollama provider.", status_code=422)
         return ["ollama"]
-    if mode == "local-first":
+    if mode == "cloud-only":
+        if preferred and preferred != "gemini":
+            raise AIEngineError("Cloud-only mode only allows the Gemini provider.", status_code=422)
+        return ["gemini"]
+    if mode == "automatic":
+        if preferred and preferred not in {"ollama", "gemini"}:
+            raise AIEngineError("Automatic mode only allows Ollama and Gemini providers.", status_code=422)
+        order: list[ProviderName] = ["ollama", "gemini"]
+    elif mode == "local-first":
         order: list[ProviderName] = ["ollama", "openai", "gemini", "groq", "anthropic"]
     else:
         order = ["openai", "anthropic", "gemini", "groq", "ollama"]
@@ -176,6 +184,21 @@ class ProviderAdapter(Protocol):
 
 
 class OllamaAdapter:
+    async def list_models(self, config: ProviderConfig) -> list[dict]:
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.get(f"{config.base_url.rstrip('/')}/api/tags")
+            response.raise_for_status()
+        models = response.json().get("models", [])
+        return [
+            {
+                "name": item["name"],
+                "size": item.get("size"),
+                "modified_at": item.get("modified_at"),
+            }
+            for item in models
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        ]
+
     async def stream(
         self,
         config: ProviderConfig,
@@ -202,10 +225,14 @@ class OllamaAdapter:
                         yield text
 
     async def check(self, config: ProviderConfig) -> dict:
-        async with httpx.AsyncClient(timeout=8) as client:
-            response = await client.get(f"{config.base_url.rstrip('/')}/api/tags")
-            response.raise_for_status()
-        names = [item.get("name") for item in response.json().get("models", [])]
+        models = await self.list_models(config)
+        names = [item["name"] for item in models]
+        if not config.model:
+            return {
+                "provider": config.name,
+                "available": bool(names),
+                "message": "Connected." if names else "Connected, but no Ollama models are installed.",
+            }
         available = config.model in names or f"{config.model}:latest" in names
         return {
             "provider": config.name,
@@ -447,9 +474,14 @@ class AIEngine:
         first_error: str | None = None
         for name in _provider_order(mode, provider):
             config = provider_config(name)
-            if not config.configured:
-                continue
             selected_model = model.strip() if model and name == provider else config.model
+            if not config.configured and not (
+                name == "ollama"
+                and provider == "ollama"
+                and bool(selected_model)
+                and _is_loopback_url(config.base_url)
+            ):
+                continue
             usage: dict = {}
             try:
                 async for part in _ADAPTERS[name].stream(config, selected_model, messages, usage):
@@ -473,6 +505,10 @@ class AIEngine:
         if mode == "local-only":
             raise AIEngineError(
                 "Local Ollama is not configured or available. Set OLLAMA_MODEL and start Ollama."
+            )
+        if mode == "cloud-only":
+            raise AIEngineError(
+                "Gemini is not configured or available. Configure Gemini on this API host."
             )
         raise AIEngineError(
             "No AI provider is configured. Configure Ollama locally or add a cloud provider API key on the API host."
@@ -498,9 +534,14 @@ class AIEngine:
         failures: list[str] = []
         for name in order:
             config = provider_config(name)
-            if not config.configured:
-                continue
             selected_model = model.strip() if model and name == provider else config.model
+            if not config.configured and not (
+                name == "ollama"
+                and provider == "ollama"
+                and bool(selected_model)
+                and _is_loopback_url(config.base_url)
+            ):
+                continue
             partial = ""
             usage: dict = {}
             try:
@@ -526,15 +567,40 @@ class AIEngine:
                     yield {"type": "reset"}
                 yield {"type": "provider_error", "provider": name, "details": str(failure)}
         if not failures:
-            failures.append(
-                "Local Ollama is not configured or available. Set OLLAMA_MODEL and start Ollama."
-                if mode == "local-only"
-                else "No AI provider is configured. Configure Ollama locally or add a cloud provider API key on the API host."
-            )
+            if mode == "local-only":
+                failures.append("Local Ollama is not configured or available. Set OLLAMA_MODEL and start Ollama.")
+            elif mode == "cloud-only":
+                failures.append("Gemini is not configured or available. Configure Gemini on this API host.")
+            else:
+                failures.append(
+                    "No AI provider is configured. Configure Ollama locally or add a cloud provider API key on the API host."
+                )
         yield {"type": "error", "details": failures[-1]}
 
-    async def check_provider(self, name: ProviderName) -> dict:
+    async def list_ollama_models(self) -> dict:
+        config = provider_config("ollama")
+        if not _is_loopback_url(config.base_url):
+            raise AIEngineError("Ollama must use a loopback URL for local model access.", status_code=403)
+        try:
+            models = await OllamaAdapter().list_models(config)
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+            provider_error = _provider_error("ollama", error)
+            raise AIEngineError(
+                f"Ollama at {config.base_url} is unavailable: {provider_error}",
+                status_code=provider_error.status_code,
+            ) from error
+        return {
+            "provider": "ollama",
+            "available": bool(models),
+            "configured_model": config.model,
+            "models": models,
+            "message": "Connected." if models else "Ollama is running, but no models are installed.",
+        }
+
+    async def check_provider(self, name: ProviderName, model: str | None = None) -> dict:
         config = provider_config(name)
+        if model and name == "ollama":
+            config = ProviderConfig(config.name, model.strip(), config.base_url, config.api_key)
         if not config.configured:
             return {"provider": name, "available": False, "message": "Provider is not configured."}
         try:

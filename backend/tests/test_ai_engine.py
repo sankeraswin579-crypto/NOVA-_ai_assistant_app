@@ -90,6 +90,126 @@ def test_cloud_first_stream_reports_provider_and_tokens(monkeypatch):
     assert events[-1] == {"type": "done", "usage": None}
 
 
+def test_gemini_adapter_streams_mocked_generation_and_usage(monkeypatch):
+    lines = [
+        'data: {"candidates":[{"content":{"parts":[{"text":"Gemini"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}',
+        'data: {"candidates":[{"content":{"parts":[{"text":" reply"}]}}]}',
+    ]
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", _fake_client_factory(lines))
+    usage = {}
+    config = ProviderConfig("gemini", "gemini-test", "https://generativelanguage.test/v1beta", "test-key")
+
+    chunks = asyncio.run(_collect(_ADAPTERS["gemini"].stream(
+        config, "gemini-test", [{"role": "user", "content": "test prompt"}], usage,
+    )))
+
+    assert "".join(chunks) == "Gemini reply"
+    assert usage == {"prompt_tokens": 4, "completion_tokens": 2}
+
+
+def test_selected_cloud_provider_failure_is_reported(monkeypatch):
+    unavailable = FakeAdapter([], httpx.ConnectError("unavailable"))
+
+    def provider_config(name):
+        if name == "gemini":
+            return _configured_provider(name, "gemini-test")
+        return ProviderConfig(name, "", "http://127.0.0.1:11434" if name == "ollama" else "https://provider.test")
+
+    monkeypatch.setattr("app.ai_engine.provider_config", provider_config)
+    monkeypatch.setitem(_ADAPTERS, "gemini", unavailable)
+
+    with pytest.raises(AIEngineError, match="Could not connect to Gemini"):
+        asyncio.run(AIEngine().generate(
+            [{"role": "user", "content": "request"}],
+            mode="cloud-first",
+            provider="gemini",
+            model="gemini-test",
+        ))
+
+
+def test_cloud_only_uses_only_gemini(monkeypatch):
+    gemini = FakeAdapter(["cloud answer"])
+    ollama = FakeAdapter(["should not be called"])
+    openai = FakeAdapter(["should not be called"])
+
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, f"{name}-model"))
+    monkeypatch.setitem(_ADAPTERS, "gemini", gemini)
+    monkeypatch.setitem(_ADAPTERS, "ollama", ollama)
+    monkeypatch.setitem(_ADAPTERS, "openai", openai)
+
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "request"}],
+        mode="cloud-only",
+    ))
+
+    assert result.provider == "gemini"
+    assert result.text == "cloud answer"
+    assert ollama.calls == []
+    assert openai.calls == []
+
+
+def test_cloud_only_unavailable_gemini_does_not_fall_back_to_ollama(monkeypatch):
+    unavailable_gemini = FakeAdapter([], httpx.ConnectError("unavailable"))
+    ollama = FakeAdapter(["should not be called"])
+
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, f"{name}-model"))
+    monkeypatch.setitem(_ADAPTERS, "gemini", unavailable_gemini)
+    monkeypatch.setitem(_ADAPTERS, "ollama", ollama)
+
+    with pytest.raises(AIEngineError, match="Could not connect to Gemini"):
+        asyncio.run(AIEngine().generate(
+            [{"role": "user", "content": "request"}],
+            mode="cloud-only",
+        ))
+
+    assert ollama.calls == []
+
+
+def test_cloud_only_stream_reports_gemini_failure_without_local_fallback(monkeypatch):
+    unavailable_gemini = FakeAdapter([], httpx.ConnectError("unavailable"))
+    ollama = FakeAdapter(["should not be called"])
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, f"{name}-model"))
+    monkeypatch.setitem(_ADAPTERS, "gemini", unavailable_gemini)
+    monkeypatch.setitem(_ADAPTERS, "ollama", ollama)
+
+    events = asyncio.run(_collect(AIEngine().stream(
+        [{"role": "user", "content": "request"}],
+        mode="cloud-only",
+    )))
+
+    assert events[-1]["type"] == "error"
+    assert "Could not connect to Gemini" in events[-1]["details"]
+    assert ollama.calls == []
+
+
+def test_automatic_prefers_ollama_then_falls_back_to_gemini(monkeypatch):
+    ollama = FakeAdapter([], httpx.ConnectError("unavailable"))
+    gemini = FakeAdapter(["Gemini answer"])
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, f"{name}-model"))
+    monkeypatch.setitem(_ADAPTERS, "ollama", ollama)
+    monkeypatch.setitem(_ADAPTERS, "gemini", gemini)
+
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "request"}],
+        mode="automatic",
+    ))
+
+    assert result.provider == "gemini"
+    assert ollama.calls and gemini.calls
+
+
+def test_explicit_and_legacy_provider_orders():
+    from app.ai_engine import _provider_order
+
+    assert _provider_order("local-only", None) == ["ollama"]
+    assert _provider_order("cloud-only", None) == ["gemini"]
+    assert _provider_order("automatic", None) == ["ollama", "gemini"]
+    assert "openai" in _provider_order("local-first", None)
+    assert "openai" in _provider_order("cloud-first", None)
+    with pytest.raises(AIEngineError, match="only allows the Gemini"):
+        _provider_order("cloud-only", "ollama")
+
+
 async def _collect(iterator):
     return [event async for event in iterator]
 

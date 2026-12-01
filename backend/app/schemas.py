@@ -29,10 +29,10 @@ def validate_project_paths(files: list[ProjectFileContext]) -> None:
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=12000)
-    conversation_id: int | None = None
+    conversation_id: int | None = Field(default=None, gt=0)
     project_name: str | None = Field(default=None, max_length=255)
     project_files: list[ProjectFileContext] = Field(default_factory=list, max_length=8)
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
 
@@ -278,6 +278,6 @@ class WriterRequest(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     tone: str = Field(default="professional", max_length=80)
     document_ids: list[int] = Field(default_factory=list, max_length=50)
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)

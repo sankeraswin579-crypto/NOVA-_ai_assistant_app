@@ -1,11 +1,42 @@
 const DEFAULT_API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8765').replace(/\/$/, '')
+export const LOCAL_API_BASE_URL = 'http://127.0.0.1:8765'
 let configuredApi: string | null = null
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+function responseErrorMessage(raw: string, status: number): string {
+  try {
+    const body = JSON.parse(raw)
+    if (typeof body?.detail === 'string') return body.detail
+  } catch {
+    // Keep the response body as the error when it is not JSON.
+  }
+  return raw || `Request failed: ${status}`
+}
+
 export async function getApiBaseUrl(): Promise<string> {
   if (configuredApi) return configuredApi
   if (window.novaDesktop?.getApiUrl) {
     try { configuredApi = (await window.novaDesktop.getApiUrl()).replace(/\/$/, '') } catch { /* use web default */ }
   }
   return configuredApi || DEFAULT_API
+}
+export async function getCloudApiBaseUrl(): Promise<string> {
+  if (window.novaDesktop?.getApiUrl) {
+    try {
+      const saved = (await window.novaDesktop.getApiUrl()).replace(/\/$/, '')
+      if (!isLocalApiBaseUrl(saved)) return saved
+    } catch {
+      // Use the web build's configured cloud API.
+    }
+  }
+  if (configuredApi && !isLocalApiBaseUrl(configuredApi)) return configuredApi
+  return DEFAULT_API
 }
 export async function setApiBaseUrl(url: string): Promise<string> {
   const clean = url.trim().replace(/\/+$/, '')
@@ -46,8 +77,7 @@ export async function apiAtBaseUrl<T = any>(base: string, path: string, options:
   const signal = options.signal ?? AbortSignal.timeout(timeoutMs)
   const response = await fetch(`${base}${path}`, { ...options, headers, signal })
   if (!response.ok) {
-    const message = await response.text()
-    throw new Error(message || `Request failed: ${response.status}`)
+    throw new ApiError(responseErrorMessage(await response.text(), response.status), response.status)
   }
   return response.json()
 }
@@ -59,6 +89,21 @@ export type AIStreamEvent = {
   details?: string
   conversation_id?: number
   sources?: { filename: string; chunk: number }[]
+}
+export type OllamaModel = {
+  name: string
+  size?: number | null
+  modified_at?: string | null
+}
+export type OllamaModelDiscovery = {
+  provider: 'ollama'
+  available: boolean
+  configured_model: string
+  models: OllamaModel[]
+  message: string
+}
+export async function discoverOllamaModels(base = LOCAL_API_BASE_URL): Promise<OllamaModelDiscovery> {
+  return apiAtBaseUrl<OllamaModelDiscovery>(base, '/api/ai/ollama/models', {}, 8000)
 }
 export async function streamApi(
   path: string,
@@ -75,9 +120,7 @@ export async function streamApi(
   })
   if (!response.ok) {
     const raw = await response.text()
-    let message = raw || `Request failed: ${response.status}`
-    try { message = JSON.parse(raw)?.detail || message } catch { /* use response text */ }
-    throw new Error(message)
+    throw new ApiError(responseErrorMessage(raw, response.status), response.status)
   }
   if (!response.body) throw new Error('The server did not start a streaming response.')
   const reader = response.body.getReader()

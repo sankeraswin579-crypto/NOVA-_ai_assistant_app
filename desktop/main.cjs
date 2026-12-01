@@ -7,6 +7,7 @@ const fs = require('fs')
 const crypto = require('crypto')
 const projectAccess = require('./project-access.cjs')
 const { assertProjectId, assertTrustedRenderer } = require('./electron-security.cjs')
+const { supportsLocalProviderDiscovery, waitForBackendReady } = require('./backend-startup.cjs')
 
 let mainWindow
 let backendProcess
@@ -357,20 +358,43 @@ ipcMain.handle('nova:run-project-test', async (event, projectId, commandId, appr
   })
 })
 
-function healthCheck(url = defaultApiUrl) {
+function inspectLocalApi(url = defaultApiUrl) {
   return new Promise(resolve => {
     let target
-    try { target = new URL(`${url}/api/health`) } catch { resolve(false); return }
+    try { target = new URL(`${url}/api/health`) } catch { resolve('unavailable'); return }
     const client = target.protocol === 'https:' ? https : http
-    const req = client.get(target, res => resolve(res.statusCode === 200))
-    req.on('error', () => resolve(false))
-    req.setTimeout(600, () => { req.destroy(); resolve(false) })
+    const req = client.get(target, res => {
+      let body = ''
+      res.on('data', chunk => {
+        if (body.length < 4096) body += chunk.toString()
+      })
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          resolve('incompatible')
+          return
+        }
+        try {
+          const health = JSON.parse(body)
+          resolve(supportsLocalProviderDiscovery(health) ? 'ready' : 'incompatible')
+        } catch {
+          resolve('incompatible')
+        }
+      })
+    })
+    req.on('error', () => resolve('unavailable'))
+    req.setTimeout(1000, () => { req.destroy(); resolve('unavailable') })
   })
 }
 
 async function startBackend() {
-  if (apiUrl !== defaultApiUrl) return
-  if (await healthCheck(apiUrl)) return
+  const existingApi = await inspectLocalApi(defaultApiUrl)
+  if (existingApi === 'ready') return true
+  if (existingApi === 'incompatible') {
+    console.error(
+      `An outdated or incompatible service is responding at ${defaultApiUrl}. Close it and restart Nova Desktop to launch the current local API.`,
+    )
+    return false
+  }
   const executable = isDev
     ? path.join(__dirname, '..', 'backend', '.venv', 'Scripts', 'python.exe')
     : path.join(process.resourcesPath, 'backend', 'nova-api.exe')
@@ -380,17 +404,17 @@ async function startBackend() {
   const cwd = isDev ? path.join(__dirname, '..', 'backend') : path.join(app.getPath('userData'))
   if (isDev && !fs.existsSync(executable)) {
     console.error(`Nova backend Python environment not found at ${executable}`)
-    return
+    return false
   }
   if (!isDev && !fs.existsSync(executable)) {
     console.error(`Nova backend sidecar not found at ${executable}`)
-    return
+    return false
   }
   if (!isDev) {
     // Keep user data and SQLite DB in the user's application data directory.
     process.env.NOVA_DATABASE_URL = `sqlite:///${path.join(app.getPath('userData'), 'nova.db').replace(/\\/g, '/')}`
   }
-  backendProcess = spawn(executable, args, {
+  const child = spawn(executable, args, {
     cwd,
     windowsHide: true,
     stdio: 'ignore',
@@ -400,7 +424,29 @@ async function startBackend() {
       NOVA_LOCAL_PROJECT_TOOLS: '1',
     },
   })
-  backendProcess.on('error', err => console.error('Nova backend could not start:', err))
+  backendProcess = child
+  let spawnError = null
+  child.on('error', error => {
+    spawnError = error
+    console.error('Nova backend could not start:', error.message)
+  })
+  child.on('exit', (code, signal) => {
+    console.error(`Nova local API process exited (code=${code}, signal=${signal || 'none'}).`)
+    if (backendProcess === child) backendProcess = null
+  })
+  try {
+    await waitForBackendReady({
+      url: defaultApiUrl,
+      healthCheck: async url => (await inspectLocalApi(url)) === 'ready',
+      child,
+      getSpawnError: () => spawnError,
+    })
+    console.info(`Nova local API is ready at ${defaultApiUrl}.`)
+    return true
+  } catch (error) {
+    console.error(`Nova local API startup failed at ${defaultApiUrl}:`, error.message)
+    return false
+  }
 }
 
 function createWindow() {

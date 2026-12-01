@@ -1,8 +1,9 @@
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from datetime import datetime, timezone
 import ipaddress
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, Path as ApiPath, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -31,6 +32,8 @@ from .ai_engine import AIEngineError, ProviderName, engine, provider_status
 from .project_memory import get_memory, memory_brief, serialize_memory, upsert_memory
 from .rag import DocumentIngestionError, extract_document_text, index_document, retrieve_context
 from .repo_intel import build_repository_index
+
+logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -76,6 +79,28 @@ def serialize_agent_run(run: AgentRun) -> dict:
         "created_at": run.created_at,
         "updated_at": run.updated_at,
     }
+
+def _get_conversation_or_404(db: Session, conversation_id: int) -> Conversation:
+    conversation = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+    if conversation is None:
+        logger.warning("Conversation lookup failed (id=%s)", conversation_id)
+        raise HTTPException(404, "Conversation not found")
+    return conversation
+
+def _get_or_create_conversation(
+    db: Session,
+    conversation_id: int | None,
+    message: str,
+) -> Conversation:
+    if conversation_id is not None:
+        return _get_conversation_or_404(db, conversation_id)
+
+    title = message.strip().replace("\n", " ")[:48] or "New conversation"
+    conversation = Conversation(title=title)
+    db.add(conversation)
+    db.commit()
+    db.refresh(conversation)
+    return conversation
 
 def serialize_coding_task(task: CodingTask) -> dict:
     plan_data = json.loads(task.plan) if task.plan else []
@@ -152,15 +177,25 @@ def health():
         "status": "ok",
         "mode": settings.ai_default_mode,
         "model_configured": bool(settings.ollama_model),
+        "capabilities": ["ollama-model-discovery"],
     }
 
 @app.get("/api/ai/providers")
 def list_ai_providers():
     return {"default_mode": settings.ai_default_mode, "providers": provider_status()}
 
+@app.get("/api/ai/ollama/models")
+async def list_ollama_models(request: Request):
+    if not is_local_project_request(request):
+        raise HTTPException(403, "Ollama model discovery is restricted to the local Nova API.")
+    try:
+        return await engine.list_ollama_models()
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+
 @app.get("/api/ai/providers/{provider}/health")
-async def check_ai_provider(provider: ProviderName):
-    return await engine.check_provider(provider)
+async def check_ai_provider(provider: ProviderName, model: str | None = Query(default=None, max_length=160)):
+    return await engine.check_provider(provider, model)
 
 def _event(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -214,18 +249,13 @@ def list_conversations(db: Session = Depends(get_db)):
     return db.query(Conversation).order_by(desc(Conversation.created_at)).limit(100).all()
 
 @app.get("/api/conversations/{conversation_id}", response_model=ConversationOut)
-def get_conversation(conversation_id: int, db: Session = Depends(get_db)):
-    item = db.query(Conversation).filter(Conversation.id == conversation_id).first()
-    if not item:
-        raise HTTPException(404, "Conversation not found")
-    return item
+def get_conversation(conversation_id: int = ApiPath(gt=0), db: Session = Depends(get_db)):
+    return _get_conversation_or_404(db, conversation_id)
 
 @app.delete("/api/conversations/{conversation_id}")
-def delete_conversation(conversation_id: int, db: Session = Depends(get_db)):
-    item = db.query(Conversation).filter(Conversation.id == conversation_id).first()
-    if not item:
-        raise HTTPException(404, "Conversation not found")
-    db.delete(item)
+def delete_conversation(conversation_id: int = ApiPath(gt=0), db: Session = Depends(get_db)):
+    conversation = _get_conversation_or_404(db, conversation_id)
+    db.delete(conversation)
     db.commit()
     return {"deleted": True}
 
@@ -237,17 +267,7 @@ async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get
         payload.mode not in {None, "local-only"} or payload.provider not in {None, "ollama"}
     ):
         raise HTTPException(422, "Project context can only be sent in local-only mode to Ollama.")
-    conversation = None
-    if payload.conversation_id:
-        conversation = db.query(Conversation).filter(Conversation.id == payload.conversation_id).first()
-        if not conversation:
-            raise HTTPException(404, "Conversation not found")
-    else:
-        title = payload.message.strip().replace("\n", " ")[:48] or "New conversation"
-        conversation = Conversation(title=title)
-        db.add(conversation)
-        db.commit()
-        db.refresh(conversation)
+    conversation = _get_or_create_conversation(db, payload.conversation_id, payload.message)
 
     history_rows = db.query(Message).filter(
         Message.conversation_id == conversation.id
@@ -287,16 +307,7 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
         raise HTTPException(403, "Project context is restricted to a local Nova API.")
     if files and (payload.mode not in {None, "local-only"} or payload.provider not in {None, "ollama"}):
         raise HTTPException(422, "Project context can only be sent in local-only mode to Ollama.")
-    if payload.conversation_id:
-        conversation = db.query(Conversation).filter(Conversation.id == payload.conversation_id).first()
-        if not conversation:
-            raise HTTPException(404, "Conversation not found")
-    else:
-        title = payload.message.strip().replace("\n", " ")[:48] or "New conversation"
-        conversation = Conversation(title=title)
-        db.add(conversation)
-        db.commit()
-        db.refresh(conversation)
+    conversation = _get_or_create_conversation(db, payload.conversation_id, payload.message)
     conversation_id = conversation.id
     history_rows = db.query(Message).filter(
         Message.conversation_id == conversation_id

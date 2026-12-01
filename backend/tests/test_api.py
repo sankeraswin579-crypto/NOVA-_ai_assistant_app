@@ -7,7 +7,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import AgentRun
 from app.ai_engine import AIEngineError, AIResult, engine
-from app.schemas import ChatRequest
+from app.schemas import ChatRequest, WriterRequest
 from pydantic import ValidationError
 
 client = TestClient(app, client=("127.0.0.1", 8765))
@@ -16,6 +16,7 @@ def test_health():
     response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+    assert "ollama-model-discovery" in response.json()["capabilities"]
 
 def test_create_and_list_note():
     response = client.post("/api/notes", json={"title": "Test note", "content": "Hello Nova"})
@@ -60,6 +61,15 @@ def test_chat_rejects_traversal_and_sensitive_project_paths():
     for path in ("../outside.py", "..\\outside.py", "config/secrets.py", ".env.local"):
         with pytest.raises(ValidationError):
             ChatRequest(message="Inspect file", project_files=[{"path": path, "content": "not sent"}])
+
+@pytest.mark.parametrize("mode", [
+    "local-only", "cloud-only", "automatic", "local-first", "cloud-first",
+])
+def test_chat_and_writer_accept_explicit_and_legacy_provider_modes(mode):
+    chat = ChatRequest(message="test", mode=mode)
+    writer = WriterRequest(action="generate", text="test", mode=mode)
+    assert chat.mode == mode
+    assert writer.mode == mode
 
 def test_chat_rejects_project_context_from_non_local_client():
     remote_client = TestClient(app, client=("192.0.2.10", 1234))

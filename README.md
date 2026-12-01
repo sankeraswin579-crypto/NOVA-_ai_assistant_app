@@ -91,7 +91,9 @@ npm run dev
 The desktop shell loads the local Vite UI. Keep the backend and Vite dev server running during development.
 
 ## 2. Local AI and privacy modes
-Nova defaults to **Local-only** mode. In this mode, the AI engine only uses a loopback Ollama endpoint and never falls back to a cloud provider. If local Ollama is unavailable or not configured, Nova shows a connection/configuration error instead of returning a canned answer. Chat messages and notes are stored in `backend/nova.db` by default.
+The desktop chat offers **Local Only**, **Cloud Only**, and **Automatic**. Local Only sends chat requests to the loopback Nova API and Ollama; Cloud Only sends them to the configured cloud Nova API using Gemini; Automatic prefers an installed local Ollama model and falls back to Gemini when local discovery is unavailable. The selected mode is saved on the desktop.
+
+Conversation history belongs to the backend that created it. Switching providers starts a separate history rather than reusing an ID against another database. Chats are stored in the selected backend's configured database; notes and documents continue to use the API URL configured in desktop Settings.
 
 To use local chat and document embeddings:
 1. Install Ollama from https://ollama.com/
@@ -103,11 +105,13 @@ ollama pull nomic-embed-text
 3. Start Ollama and configure `backend/.env`:
 ```env
 OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=llama3.2:3b
+OLLAMA_MODEL=llama3.2:3b # optional default; the desktop discovers installed chat models
 OLLAMA_EMBEDDING_MODEL=nomic-embed-text
 NOVA_AI_DEFAULT_MODE=local-only
 ```
-4. Restart FastAPI. Imported documents are saved even when embeddings are unavailable, but Writer document Q&A requires a local embedding model and will report indexing errors.
+4. Restart FastAPI. Ollama must stay bound to loopback; Nova's local API discovers models through `/api/tags` and never exposes Ollama's API. Imported documents are saved even when embeddings are unavailable, but Writer document Q&A requires a local embedding model and will report indexing errors.
+
+After upgrading Nova Desktop, close any older desktop/backend process that is still listening on `127.0.0.1:8765` before relaunching. The desktop checks for the model-discovery capability and reports an outdated local API instead of treating a generic `/api/health` response as ready.
 
 ## 3. Cloud providers
 To enable cloud providers, configure the API host's `backend/.env` with one or more credentials and model names, then restart FastAPI:
@@ -119,9 +123,9 @@ OPENAI_MODEL=gpt-4o-mini
 GROQ_API_KEY=
 GROQ_MODEL=llama-3.3-70b-versatile
 ```
-In Settings, choose **Local-first** or **Cloud-first** (or select a cloud provider directly). These modes can send prompts and retrieved document excerpts to a cloud provider. **Local-only** prevents cloud requests even if credentials are configured. Provider API keys are never stored in the browser or desktop UI. Use the Settings connection test to check configured providers.
+Configure Gemini credentials only on the cloud API host. In Nova's provider selector, **Cloud Only** uses Gemini through that API; the desktop does not send keys to the frontend. **Automatic** may send chat prompts to Gemini when local Ollama is unavailable. Local project context is never sent to Gemini; start a new local conversation before attaching it if the active conversation belongs to the cloud backend. Use Settings to inspect local/Gemini status and test the active provider.
 
-The mode can be set for a backend deployment with `NOVA_AI_DEFAULT_MODE=local-only|local-first|cloud-first`; the desktop user's explicit Settings selection takes precedence for their requests. Project files, project agents, code proposals, and test explanations remain restricted to a loopback API and local Ollama in every mode.
+The backend's `NOVA_AI_DEFAULT_MODE` accepts `local-only`, `cloud-only`, or `automatic`; the legacy `local-first` and `cloud-first` values remain supported for existing API clients. Chat and Writer requests also accept the explicit modes. Cloud Only uses Gemini exclusively, Local Only uses Ollama exclusively, and Automatic prefers Ollama before Gemini. The desktop provider choice takes precedence for chat and Writer requests. Project files, project agents, code proposals, and test explanations remain restricted to a loopback API and local Ollama in every mode; coding-agent approval safeguards are unchanged.
 
 ## 4. Build the web app
 Build frontend:
@@ -176,7 +180,15 @@ Open **Agent Command Center**, choose a project in Project Explorer, then descri
 The workflow is supervised, not autonomous: generated code remains a proposal until each file is individually approved in an operating-system dialog, with a backup and stale-file check. QA test commands are offered separately and only run after OS confirmation; output is sanitized before the QA agent receives it. No model-generated shell command is executed. Agent runs and event logs are saved to the local SQLite database; logs may contain agent-written excerpts, but project files are not uploaded as run records. Agent endpoints are disabled unless `NOVA_LOCAL_PROJECT_TOOLS=1` is enabled and accept only local callers/origins; project data is sent only to a loopback Nova API and loopback Ollama model. This MVP runs the four roles sequentially on the configured Ollama model; parallel execution, multi-provider model routing, and automatic retries are not enabled.
 
 ### Prepare an online API deployment
-The API can run as a Docker container on a host that supports persistent volumes. Build from `backend/` and mount a persistent volume at `/data`; set `NOVA_DATABASE_URL=sqlite:////data/nova.db`, `NOVA_CORS_ORIGINS=*`, and optionally `OLLAMA_BASE_URL` / `OLLAMA_MODEL`. `*` permits Electron desktop and hosted web origins; use explicit trusted web origins when you only have a browser client. Configure the host's health check to `GET /api/health`. `backend/Dockerfile` includes the container setup. For a local Windows server, run `scripts/run-online-api.ps1`; use a trusted HTTPS reverse proxy before allowing internet access. These steps prepare the service, but do not provision a cloud account or publish it.
+The API can run as a Docker container on a host that supports persistent volumes. For Render with SQLite:
+
+1. Attach a persistent disk to the web service, mounted at `/data`.
+2. Set `NOVA_DATABASE_URL=sqlite:////data/nova.db`.
+3. Keep the service to one instance; a Render disk is not shared between instances.
+
+Do not replace an existing PostgreSQL `NOVA_DATABASE_URL` with SQLite. If migrating an existing SQLite deployment to a disk, back up and copy its existing database file to the mounted disk before changing the URL; attaching a new disk does not copy data from the container filesystem. The API's `/api/health` endpoint confirms the app is running, not that its database storage survives a redeploy.
+
+Set `NOVA_CORS_ORIGINS` to the required frontend origins (or `*` where appropriate) and optionally configure model providers. `backend/Dockerfile` includes the container setup. For a local Windows server, run `scripts/run-online-api.ps1`; use a trusted HTTPS reverse proxy before allowing internet access. These steps prepare the service, but do not provision a cloud account or publish it.
 
 ## 6. Tests
 ```powershell

@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     anthropic_model: str = Field(default="", validation_alias="ANTHROPIC_MODEL")
     anthropic_base_url: str = Field(default="https://api.anthropic.com", validation_alias="ANTHROPIC_BASE_URL")
     anthropic_max_tokens: int = Field(default=4096, validation_alias="ANTHROPIC_MAX_TOKENS")
-    ai_default_mode: Literal["local-only", "local-first", "cloud-first"] = Field(
+    ai_default_mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] = Field(
         default="local-only", validation_alias="NOVA_AI_DEFAULT_MODE",
     )
     local_project_tools: bool = Field(default=False, validation_alias="NOVA_LOCAL_PROJECT_TOOLS")
