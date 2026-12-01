@@ -29,7 +29,7 @@ function cloudResponse(url: string): Response {
 
 describe('chat provider routing', () => {
   beforeEach(() => {
-    vi.stubGlobal('window', {})
+    vi.stubGlobal('window', { novaDesktop: { desktop: true } })
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.startsWith(LOCAL_API_BASE_URL)) return jsonResponse(localDiscovery)
@@ -48,7 +48,24 @@ describe('chat provider routing', () => {
     expect(route.baseUrl).toBe(LOCAL_API_BASE_URL)
   })
 
+  it('keeps Local Only on Ollama even when a prior cloud route is supplied', async () => {
+    const route = await resolveChatRoute('local-only', 'installed-model', 'cloud')
+
+    expect(route.backend).toBe('local')
+    expect(route.provider).toBe('ollama')
+  })
+
+  it('prefers the installed Ollama model for Automatic mode in Nova Desktop', async () => {
+    const route = await resolveChatRoute('automatic', 'other-model')
+
+    expect(route.backend).toBe('local')
+    expect(route.provider).toBe('ollama')
+    expect(route.model).toBe('other-model')
+    expect(route.mode).toBe('automatic')
+  })
+
   it('routes Cloud Only to Gemini and never probes local Ollama', async () => {
+    vi.stubGlobal('window', {})
     const route = await resolveChatRoute('cloud-only', 'installed-model')
 
     expect(route.backend).toBe('cloud')
@@ -58,12 +75,45 @@ describe('chat provider routing', () => {
     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
   })
 
+  it('keeps Cloud Only Gemini-exclusive even when a prior local route is supplied', async () => {
+    vi.stubGlobal('window', {})
+
+    const route = await resolveChatRoute('cloud-only', 'installed-model', 'local')
+
+    expect(route.backend).toBe('cloud')
+    expect(route.provider).toBe('gemini')
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
+  })
+
+  it('uses Gemini directly for Automatic mode in hosted web without probing localhost', async () => {
+    vi.stubGlobal('window', {})
+
+    const route = await resolveChatRoute('automatic', 'installed-model')
+
+    expect(route.backend).toBe('cloud')
+    expect(route.provider).toBe('gemini')
+    expect(route.mode).toBe('automatic')
+    expect(route.message).toContain('Automatic mode uses Gemini in the web app')
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
+  })
+
+  it('explains that Local Only requires Desktop in hosted web without probing localhost', async () => {
+    vi.stubGlobal('window', {})
+
+    await expect(resolveChatRoute('local-only', 'installed-model'))
+      .rejects.toThrow('Local Only requires Nova Desktop')
+
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it('switches between local and cloud routes without sharing a backend', async () => {
     const local = await resolveChatRoute('local-only', 'installed-model')
     const cloud = await resolveChatRoute('cloud-only', 'installed-model')
 
     expect(local.baseUrl).not.toBe(cloud.baseUrl)
     expect(local.backend).not.toBe(cloud.backend)
+    expect(cloud.provider).toBe('gemini')
+    expect(cloud.mode).toBe('cloud-only')
   })
 
   it('sends the selected Local Only, Cloud Only, and Automatic API modes', async () => {
@@ -128,7 +178,10 @@ describe('chat provider routing', () => {
     })
 
     await expect(resolveChatRoute('local-only', 'installed-model')).rejects.toThrow(`Local Nova API at ${LOCAL_API_BASE_URL} rejected Ollama model discovery (503)`)
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
+    vi.mocked(fetch).mockClear()
     await expect(resolveChatRoute('cloud-only', 'installed-model')).rejects.toThrow('Gemini unavailable')
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
   })
 
   it('identifies Ollama failure separately from an unavailable FastAPI sidecar', async () => {

@@ -134,6 +134,7 @@ cd frontend
 npm run build
 ```
 Deploy `frontend/dist` to a static host (e.g. Vercel or Netlify). Deploy the FastAPI backend to a Python host that supports persistent storage, and set `VITE_API_BASE_URL` to the deployed API URL before building the frontend.
+Hosted web builds use the configured cloud API for Automatic mode and do not probe `127.0.0.1`; Local Only requires Nova Desktop, which starts the loopback FastAPI sidecar. A hosted page cannot use a standalone local service by default; enabling that would require a separately secured browser integration for CORS and local-network access.
 
 Important: SQLite on many ephemeral hosting services is not durable. Use a persistent disk or PostgreSQL for production. Configure CORS in `backend/.env` with the exact deployed frontend origin.
 

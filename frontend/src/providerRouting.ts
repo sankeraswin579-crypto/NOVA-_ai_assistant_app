@@ -2,6 +2,7 @@ import {
   ApiError, apiAtBaseUrl,
   discoverOllamaModels,
   getCloudApiBaseUrl,
+  isNovaDesktopApp,
   LOCAL_API_BASE_URL,
   type OllamaModelDiscovery,
 } from './api'
@@ -37,12 +38,12 @@ export async function resolveChatRoute(
   preferredLocalModel: string,
   preferredBackend?: ChatBackend,
 ): Promise<ChatRoute> {
-  const cloudBaseUrl = await getCloudApiBaseUrl()
   const cloudRoute = async (
     message = '',
     routeMode: 'cloud-only' | 'automatic' = 'cloud-only',
   ): Promise<ChatRoute> => {
     try {
+      const cloudBaseUrl = await getCloudApiBaseUrl()
       const [health, config] = await Promise.all([
         apiAtBaseUrl<ProviderHealth>(cloudBaseUrl, '/api/ai/providers/gemini/health', {}, 15000),
         apiAtBaseUrl<ProviderList>(cloudBaseUrl, '/api/ai/providers'),
@@ -62,6 +63,24 @@ export async function resolveChatRoute(
       const detail = error instanceof Error ? error.message : 'Cloud API is unavailable.'
       throw new Error(`Gemini unavailable: ${detail}`)
     }
+  }
+
+  const desktopApp = isNovaDesktopApp()
+  if (!desktopApp && mode === 'local-only') {
+    throw new Error(
+      'Local Only requires Nova Desktop, which starts the local Nova API and connects to Ollama. '
+      + 'A separately running service is not supported by the hosted web app without a separately secured browser integration for CORS and local-network access.',
+    )
+  }
+  if (mode === 'cloud-only') return cloudRoute()
+  if (!desktopApp && mode === 'automatic') {
+    if (preferredBackend === 'local') {
+      throw new Error('This conversation belongs to Nova Desktop. Open it there to keep using its local history.')
+    }
+    return cloudRoute(
+      'Automatic mode uses Gemini in the web app. Use Nova Desktop for local Ollama.',
+      'automatic',
+    )
   }
 
   const localRoute = async (routeMode: 'local-only' | 'automatic' = 'local-only'): Promise<ChatRoute> => {
@@ -99,18 +118,17 @@ export async function resolveChatRoute(
     }
   }
 
+  if (mode === 'local-only') return localRoute()
   if (preferredBackend === 'cloud') {
-    return cloudRoute('', mode === 'automatic' ? 'automatic' : 'cloud-only')
+    return cloudRoute('', 'automatic')
   }
   if (preferredBackend === 'local') {
-    return localRoute(mode === 'automatic' ? 'automatic' : 'local-only')
+    return localRoute('automatic')
   }
-  if (mode === 'cloud-only') return cloudRoute()
   try {
-    return await localRoute(mode === 'automatic' ? 'automatic' : 'local-only')
+    return await localRoute('automatic')
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'Local Ollama is unavailable.'
-    if (mode === 'local-only') throw new Error(reason)
     return cloudRoute(`Automatic mode selected Gemini because ${reason}`, 'automatic')
   }
 }

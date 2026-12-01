@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowUp, Bot, Check, ChevronDown, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
 import {
   ApiError, api, apiAtBaseUrl, discoverOllamaModels, getApiBaseUrl, getCloudApiBaseUrl,
-  isLocalApiBaseUrl, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl,
+  isLocalApiBaseUrl, isNovaDesktopApp, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl,
   type OllamaModel,
 } from './api'
 import ProjectWorkspace from './ProjectWorkspace'
@@ -97,12 +97,19 @@ export default function App() {
   function saveBots(next: AutoBot[]) { setBots(next); localStorage.setItem('nova-autobots', JSON.stringify(next)) }
 
   async function refreshProviderStatus() {
-    const cloudBase = await getCloudApiBaseUrl()
+    const desktopApp = isNovaDesktopApp()
     const [localResult, healthResult] = await Promise.allSettled([
-      discoverOllamaModels(LOCAL_API_BASE_URL),
-      apiAtBaseUrl<{ available: boolean; message: string }>(cloudBase, '/api/ai/providers/gemini/health', {}, 15000),
+      desktopApp ? discoverOllamaModels(LOCAL_API_BASE_URL) : Promise.resolve(null),
+      getCloudApiBaseUrl().then(cloudBase =>
+        apiAtBaseUrl<{ available: boolean; message: string }>(cloudBase, '/api/ai/providers/gemini/health', {}, 15000),
+      ),
     ])
-    if (localResult.status === 'fulfilled') {
+    if (!desktopApp) {
+      setOllamaModels([])
+      setOllamaStatus(
+        'Local AI is provided by Nova Desktop. Hosted web browsers do not probe localhost; standalone services need a separately secured browser integration.',
+      )
+    } else if (localResult.status === 'fulfilled' && localResult.value) {
       const discovery = localResult.value
       setOllamaModels(discovery.models)
       setOllamaStatus(discovery.message)
@@ -113,7 +120,7 @@ export default function App() {
         }
         return discovery.models[0]?.name || ''
       })
-    } else {
+    } else if (localResult.status === 'rejected') {
       setOllamaModels([])
       setOllamaStatus(localResult.reason instanceof Error ? localResult.reason.message : 'Local Ollama is unavailable.')
     }
@@ -141,7 +148,7 @@ export default function App() {
       setAiOnline(true)
       if (target.message) setAiConnection(target.message)
       if (target.backend === 'local') setOllamaStatus(target.message || 'Connected.')
-      else setGeminiStatus(target.message || 'Connected.')
+      else setGeminiStatus('Connected.')
       const history = await apiAtBaseUrl<Conversation[]>(target.baseUrl, '/api/conversations')
       if (generation !== providerGeneration.current) return
       setConversations(history)
@@ -412,7 +419,7 @@ export default function App() {
       setActiveAI(`${target.provider}:${target.model || 'default'}`)
       setAiConnection(target.message || 'Connected.')
       if (target.backend === 'local') setOllamaStatus(target.message || 'Connected.')
-      else setGeminiStatus(target.message || 'Connected.')
+      else setGeminiStatus('Connected.')
       notify(`${target.provider} connection successful`)
     } catch (e) {
       setAiOnline(false)
@@ -569,7 +576,7 @@ export default function App() {
           {busy && <div className="message-row assistant"><div className="message-avatar"><Sparkles size={16}/></div><div className="typing"><i/><i/><i/> Streaming response from {activeAI || 'selected provider'}</div></div>}
           <div className="feed-bottom"/>
         </div>}
-        <div className="composer-wrap">{projectContext&&<div className="project-context-chip"><FolderOpen size={14}/><span><strong>{projectContext.name}</strong> · {projectContext.paths.length} files selected · relevant retrieval</span><button title="Remove project context" onClick={()=>setProjectContext(null)}><X size={14}/></button></div>}<div className="composer"><button className="composer-plus" title="Import a document" onClick={()=>document.getElementById('chat-file')?.click()}><Plus size={18}/></button><button className="composer-plus" title="Choose local project" onClick={()=>void chooseProject()}><FolderOpen size={17}/></button><input id="chat-input" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void sendMessage()}}} placeholder="Ask Nova anything..." /><input id="chat-file" type="file" accept=".txt,.pdf,.docx" hidden onChange={e=>void importDocument(e.target.files?.[0])}/><span className="composer-mode" title={activeAI || providerMode}><span className={providerMode==='local-only'?'local-dot':'cloud-dot'}/>{providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic'}<ChevronDown size={13}/></span><button className="send-button" disabled={!input.trim()||busy} onClick={()=>void sendMessage()}><Send size={16}/></button></div><div className="composer-foot"><span><span className="tiny-lock">◇</span> {projectContext?'Project context stays local':providerMode==='local-only'?'Local-only mode blocks all cloud AI requests':'Cloud mode sends prompts to the configured Gemini service.'}</span><span>Enter to send <kbd>↵</kbd></span></div></div>
+        <div className="composer-wrap">{projectContext&&<div className="project-context-chip"><FolderOpen size={14}/><span><strong>{projectContext.name}</strong> · {projectContext.paths.length} files selected · relevant retrieval</span><button title="Remove project context" onClick={()=>setProjectContext(null)}><X size={14}/></button></div>}<div className="composer"><button className="composer-plus" title="Import a document" onClick={()=>document.getElementById('chat-file')?.click()}><Plus size={18}/></button><button className="composer-plus" title="Choose local project" onClick={()=>void chooseProject()}><FolderOpen size={17}/></button><input id="chat-input" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void sendMessage()}}} placeholder="Ask Nova anything..." /><input id="chat-file" type="file" accept=".txt,.pdf,.docx" hidden onChange={e=>void importDocument(e.target.files?.[0])}/><span className="composer-mode" title={activeAI || providerMode}><span className={providerMode==='local-only'?'local-dot':'cloud-dot'}/>{providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic'}<ChevronDown size={13}/></span><button className="send-button" disabled={!input.trim()||busy} onClick={()=>void sendMessage()}><Send size={16}/></button></div><div className="composer-foot"><span><span className="tiny-lock">◇</span> {projectContext?'Project context stays local':providerMode==='local-only'?'Local-only mode blocks all cloud AI requests':providerMode==='automatic'&&!isNovaDesktopApp()?'Automatic mode uses Gemini in web browsers; use Nova Desktop for local Ollama.':'Cloud mode sends prompts to the configured Gemini service.'}</span><span>Enter to send <kbd>↵</kbd></span></div></div>
       </section>}
       {view==='project'&&<ProjectWorkspace project={projectSelection} selectedPaths={selectedProjectPaths} onChooseProject={()=>void chooseProject()} onAttachToChat={attachProject} onRefresh={refreshProject} onTogglePath={toggleProjectPath} onSendToCodingAgent={(prompt)=>{setPendingAgentPrompt(prompt);setView('agents');setAgentTab('coder')}}/>}
       {view==='agents' && (
@@ -643,12 +650,12 @@ export default function App() {
             <select className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100" value={providerMode} disabled={busy||botBusy} onChange={event=>changeProviderMode(event.target.value)}>
               <option value="local-only">Local Only · Ollama on this computer</option>
               <option value="cloud-only">Cloud Only · Gemini via Nova API</option>
-              <option value="automatic">Automatic · prefer local, then Gemini</option>
+              <option value="automatic">{isNovaDesktopApp()?'Automatic · prefer local, then Gemini':'Automatic · Gemini in web browsers'}</option>
             </select>
           </label>
           <label>Ollama model
             <select className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100" value={ollamaModel} onChange={event=>setOllamaModel(event.target.value)} disabled={!ollamaModels.length}>
-              {!ollamaModels.length && <option value="">No local models discovered</option>}
+            {!ollamaModels.length && <option value="">{isNovaDesktopApp()?'No local models discovered':'Open Nova Desktop to discover local models'}</option>}
               {ollamaModels.map(model=><option key={model.name} value={model.name}>{model.name}</option>)}
             </select>
           </label>
@@ -661,6 +668,7 @@ export default function App() {
             <p>Local Ollama: <span className="text-slate-200">{ollamaStatus}</span></p>
             <p>Cloud Gemini: <span className="text-slate-200">{geminiStatus}</span></p>
           </div>
+          {!isNovaDesktopApp()&&<p className="ai-key-note">The hosted web app does not connect to 127.0.0.1. Use Nova Desktop for local AI; a standalone service needs a separately secured browser integration.</p>}
           <p className="ai-key-note">Gemini credentials remain on the configured Nova API host. The desktop never sends secrets to the frontend.</p>
         </div>
         <div className="setting-row"><div className="setting-icon"><FileText size={17}/></div><div><strong>Storage</strong><p>Chats, notes, and imported text are stored by the selected backend.</p></div></div>

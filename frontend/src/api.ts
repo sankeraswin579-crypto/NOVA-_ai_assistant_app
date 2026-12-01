@@ -1,4 +1,4 @@
-const DEFAULT_API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8765').replace(/\/$/, '')
+const CONFIGURED_API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 export const LOCAL_API_BASE_URL = 'http://127.0.0.1:8765'
 let configuredApi: string | null = null
 
@@ -7,6 +7,23 @@ export class ApiError extends Error {
     super(message)
     this.name = 'ApiError'
   }
+}
+
+export function isNovaDesktopApp(): boolean {
+  return typeof window !== 'undefined' && window.novaDesktop?.desktop === true
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return ['localhost', '127.0.0.1', '[::1]', '::1'].includes(hostname)
+}
+
+function getDefaultApiBaseUrl(): string {
+  if (CONFIGURED_API) return CONFIGURED_API
+  if (isNovaDesktopApp()) return LOCAL_API_BASE_URL
+  if (typeof window !== 'undefined' && window.location) {
+    return isLoopbackHostname(window.location.hostname) ? LOCAL_API_BASE_URL : window.location.origin
+  }
+  return LOCAL_API_BASE_URL
 }
 
 function responseErrorMessage(raw: string, status: number): string {
@@ -24,7 +41,7 @@ export async function getApiBaseUrl(): Promise<string> {
   if (window.novaDesktop?.getApiUrl) {
     try { configuredApi = (await window.novaDesktop.getApiUrl()).replace(/\/$/, '') } catch { /* use web default */ }
   }
-  return configuredApi || DEFAULT_API
+  return configuredApi || getDefaultApiBaseUrl()
 }
 export async function getCloudApiBaseUrl(): Promise<string> {
   if (window.novaDesktop?.getApiUrl) {
@@ -36,7 +53,8 @@ export async function getCloudApiBaseUrl(): Promise<string> {
     }
   }
   if (configuredApi && !isLocalApiBaseUrl(configuredApi)) return configuredApi
-  return DEFAULT_API
+  if (CONFIGURED_API && !isLocalApiBaseUrl(CONFIGURED_API)) return CONFIGURED_API
+  throw new Error('Cloud API is not configured. Set VITE_API_BASE_URL to the deployed Nova API.')
 }
 export async function setApiBaseUrl(url: string): Promise<string> {
   const clean = url.trim().replace(/\/+$/, '')
@@ -212,4 +230,4 @@ export async function saveProjectMemory(
     redirect: 'error',
   })
 }
-export const API = DEFAULT_API
+export const API = CONFIGURED_API
