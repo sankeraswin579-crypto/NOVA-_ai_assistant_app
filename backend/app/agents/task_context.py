@@ -24,6 +24,9 @@ class TaskContext:
         self.plan: list[dict[str, Any]] = []
         self.tool_history: list[dict[str, Any]] = []
         self.proposals: dict[str, dict[str, Any]] = {}
+        self.pending_approval: dict[str, Any] | None = None
+        self.provider: str | None = None
+        self.model: str | None = None
         self.summary: str = ""
         self.error_message: str | None = None
 
@@ -74,6 +77,10 @@ class TaskContext:
             "iteration": self.iteration,
             "max_iterations": self.max_iterations,
             "plan": self.plan,
+            "tool_history": self.tool_history,
+            "pending_approval": self.pending_approval,
+            "provider": self.provider,
+            "model": self.model,
             "proposals": list(self.proposals.values()),
             "proposal_set_id": self.proposal_set_id,
             "summary": self.summary,

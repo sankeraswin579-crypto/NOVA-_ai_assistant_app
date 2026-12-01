@@ -1,11 +1,15 @@
+import asyncio
 import json
 import logging
+import secrets
 from typing import Any, Callable
+
+from pydantic import ValidationError
 
 from app.ai_engine import engine
 from .task_context import TaskContext
 from .tool_registry import ToolRegistry
-from .tool_schemas import TOOL_DEFINITIONS
+from .tool_schemas import TOOL_DEFINITIONS, ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +107,9 @@ class ExecutionLoop:
             self.context.summary = "Task cancelled by user."
             self._emit("cancelled", {"message": "Task cancelled by user."})
             return False
+        if self.context.pending_approval:
+            self.context.status = "awaiting_approval"
+            return False
 
         self.context.iteration += 1
         if self.context.iteration > self.context.max_iterations:
@@ -125,17 +132,44 @@ class ExecutionLoop:
         system = CODER_SYSTEM_PROMPT.format(tools=json.dumps(TOOL_DEFINITIONS, indent=2))
 
         try:
-            result = await engine.generate(
-                [
+            generation = asyncio.create_task(engine.generate([
                     {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ],
                 mode=self.mode,
                 provider=self.provider,
                 model=self.model,
-            )
+            ))
+            while not generation.done():
+                if self.should_cancel and self.should_cancel():
+                    generation.cancel()
+                    await asyncio.gather(generation, return_exceptions=True)
+                    self.context.status = "cancelled"
+                    self.context.summary = "Task cancelled by user."
+                    self._emit("cancelled", {"message": "Task cancelled by user."})
+                    return False
+                await asyncio.wait({generation}, timeout=0.2)
+            result = await generation
+            self.context.provider = result.provider
+            self.context.model = result.model
+            self._emit("provider", {
+                "provider": result.provider,
+                "model": result.model,
+                "message": f"Coding agent is using {result.provider} · {result.model}.",
+            })
+            if result.fallback_from:
+                self._emit("fallback", {
+                    "message": f"Provider fallback: {result.fallback_from}",
+                })
             parsed = self._parse_model_response(result.text)
             self._parse_failures = 0
+        except asyncio.CancelledError:
+            if self.should_cancel and self.should_cancel():
+                self.context.status = "cancelled"
+                self.context.summary = "Task cancelled by user."
+                self._emit("cancelled", {"message": self.context.summary})
+                return False
+            raise
         except ValueError as parse_err:
             self._parse_failures += 1
             if self._parse_failures <= 2:
@@ -182,8 +216,23 @@ class ExecutionLoop:
             })
             return False
 
-        tool_name = action.get("tool")
-        parameters = action.get("parameters") or {}
+        try:
+            validated_call = ToolCall.model_validate(action)
+        except ValidationError as error:
+            message = f"Model requested an invalid tool call: {error.errors()[0]['msg']}"
+            self.context.tool_history.append({
+                "iteration": self.context.iteration,
+                "tool": "_validation",
+                "parameters": {},
+                "status": "error",
+                "output": None,
+                "error": message,
+            })
+            self._emit("error", {"message": message})
+            return True
+
+        tool_name = validated_call.tool
+        parameters = validated_call.parameters
 
         self._emit("tool_call", {
             "tool": tool_name,
@@ -192,6 +241,21 @@ class ExecutionLoop:
 
         tool_result = self.registry.execute(tool_name, parameters)
         self.context.record_tool_execution(tool_name, parameters, tool_result)
+        if tool_result.status == "approval_required":
+            approval_id = secrets.token_urlsafe(24)
+            self.context.pending_approval = {
+                "approval_id": approval_id,
+                "tool": tool_name,
+                "parameters": parameters,
+            }
+            self.context.status = "awaiting_approval"
+            self._emit("approval_required", {
+                "approval_id": approval_id,
+                "tool": tool_name,
+                "parameters": parameters,
+                "message": f"Waiting for approval to run: {parameters.get('command', '')}",
+            })
+            return False
 
         # In autonomous edit & verify mode, apply non-destructive edits via checkpoint so tests/builds see real code
         if (

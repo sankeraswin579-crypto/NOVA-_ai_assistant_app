@@ -13,6 +13,7 @@ let mainWindow
 let backendProcess
 let selectedProjectRoot
 let selectedProjectId
+const activeAgentCommands = new Map()
 const isDev = !app.isPackaged
 const apiPort = 8765
 const defaultApiUrl = `http://127.0.0.1:${apiPort}`
@@ -186,11 +187,34 @@ ipcMain.handle('nova:delete-project-file', async (event, projectId, relativePath
   return projectAccess.deleteProjectFile(projectRoot, backupRoot, relativePath, true)
 })
 
-function runWorkspaceSpawn(projectRoot, executable, args, { timeoutMs = 15000, maxBytes = 512000 } = {}) {
+function resolveWorkspaceCommand(executable, args) {
+  if (process.platform !== 'win32' || !['npm', 'npm.cmd', 'npx', 'npx.cmd'].includes(executable.toLowerCase())) {
+    return { executable, args }
+  }
+  const commandName = executable.toLowerCase().startsWith('npx') ? 'npx' : 'npm'
+  const pathEntries = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+  for (const directory of pathEntries) {
+    const commandPath = path.join(directory, `${commandName}.cmd`)
+    const cliName = commandName === 'npm' ? 'npm-cli.js' : 'npx-cli.js'
+    const cliPath = path.join(directory, 'node_modules', 'npm', 'bin', cliName)
+    const nodePath = path.join(directory, 'node.exe')
+    if (fs.existsSync(commandPath) && fs.existsSync(cliPath) && fs.existsSync(nodePath)) {
+      return { executable: nodePath, args: [cliPath, ...args] }
+    }
+  }
+  throw new Error(`Could not resolve a safe Node.js entry point for ${commandName}. Install Node.js and restart Nova Desktop.`)
+}
+
+function runWorkspaceSpawn(projectRoot, executable, args, {
+  timeoutMs = 15000,
+  maxBytes = 512000,
+  commandId,
+  commandProjectId,
+} = {}) {
   return new Promise((resolve, reject) => {
     const windows = process.platform === 'win32'
-    const resolvedExe = windows && (executable === 'npm' || executable === 'npx') ? `${executable}.cmd` : executable
-    const child = spawn(resolvedExe, args, {
+    const resolved = resolveWorkspaceCommand(executable, args)
+    const child = spawn(resolved.executable, resolved.args, {
       cwd: projectRoot,
       windowsHide: true,
       shell: false,
@@ -199,7 +223,10 @@ function runWorkspaceSpawn(projectRoot, executable, args, { timeoutMs = 15000, m
     let output = ''
     let settled = false
     let truncated = false
-    const terminate = () => {
+    let stopReason = ''
+    const terminate = reason => {
+      if (stopReason) return
+      stopReason = reason || 'terminated'
       if (windows && child.pid) {
         const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
         killer.on('error', () => child.kill())
@@ -213,26 +240,38 @@ function runWorkspaceSpawn(projectRoot, executable, args, { timeoutMs = 15000, m
       if (output.length > maxBytes) {
         output = `${output.slice(0, maxBytes)}\n[Output truncated at ${Math.round(maxBytes / 1024)} KB.]`
         truncated = true
-        terminate()
+        terminate('output limit')
       }
     }
     const timer = setTimeout(() => {
       append(`\n[Command timed out after ${Math.round(timeoutMs / 1000)}s.]`)
-      terminate()
+      terminate('timeout')
     }, timeoutMs)
+    if (commandId) {
+      activeAgentCommands.set(commandId, {
+        projectId: commandProjectId,
+        cancel: () => {
+          append('\n[Command cancelled by user.]')
+          terminate('cancelled')
+        },
+      })
+    }
     child.stdout.on('data', append)
     child.stderr.on('data', append)
     child.on('error', err => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (commandId) activeAgentCommands.delete(commandId)
       reject(err)
     })
     child.on('close', code => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      resolve({ exitCode: code, output: projectAccess.sanitizeContent(output).content })
+      if (commandId) activeAgentCommands.delete(commandId)
+      const exitCode = code ?? (stopReason === 'timeout' ? 124 : stopReason === 'cancelled' ? 130 : 1)
+      resolve({ exitCode, output: projectAccess.sanitizeContent(output).content })
     })
   })
 }
@@ -268,20 +307,57 @@ ipcMain.handle('nova:git-log', async (event, projectId, limit = 15) => {
 ipcMain.handle('nova:run-terminal-command', async (event, projectId, commandString) => {
   const projectRoot = guardProjectAction(event, projectId)
   const parsed = projectAccess.splitCommandArgs(commandString)
-  if (!parsed.isReadOnly) {
-    const confirmation = await dialog.showMessageBox(mainWindow, {
-      type: 'warning',
-      buttons: ['Cancel', 'Run in workspace'],
-      defaultId: 0,
-      cancelId: 0,
-      message: `Run command in ${path.basename(projectRoot)}?`,
-      detail: `${commandString.trim()}\n\nCommands execute locally inside the selected workspace with a minimal environment.`,
-    })
-    if (confirmation.response !== 1) return { approved: false, exitCode: null, output: '' }
-    assertProjectId(selectedProjectId, projectId)
-  }
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Approve and run'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Run command in ${path.basename(projectRoot)}?`,
+    detail: `${commandString.trim()}\n\nAll terminal commands require explicit approval and run inside the selected workspace with a reduced environment.`,
+  })
+  if (confirmation.response !== 1) return { approved: false, exitCode: null, output: '' }
+  assertProjectId(selectedProjectId, projectId)
   const res = await runWorkspaceSpawn(projectRoot, parsed.executable, parsed.args, { timeoutMs: 120000 })
   return { approved: true, command: commandString.trim(), exitCode: res.exitCode, output: res.output }
+})
+
+ipcMain.handle('nova:run-agent-command', async (event, projectId, commandString, timeoutSeconds, commandId) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  const parsed = projectAccess.validateAgentCommand(commandString)
+  if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 5 || timeoutSeconds > 180) {
+    throw new Error('Agent command timeout must be between 5 and 180 seconds.')
+  }
+  if (typeof commandId !== 'string' || !/^[A-Za-z0-9._-]{8,100}$/.test(commandId) || activeAgentCommands.has(commandId)) {
+    throw new Error('Invalid or duplicate agent command identifier.')
+  }
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Approve and run'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Approve development command in ${path.basename(projectRoot)}?`,
+    detail: `${commandString.trim()}\n\nThis command runs only in the selected workspace. Nova will not push or deploy.`,
+  })
+  if (confirmation.response !== 1) return { approved: false, exitCode: null, output: '' }
+  assertProjectId(selectedProjectId, projectId)
+  const result = await runWorkspaceSpawn(projectRoot, parsed.executable, parsed.args, {
+    timeoutMs: timeoutSeconds * 1000,
+    maxBytes: 512000,
+    commandId,
+    commandProjectId: projectId,
+  })
+  const output = result.output.length > 12000
+    ? `[Output truncated to the last 12,000 characters.]\n${result.output.slice(-11960)}`
+    : result.output
+  return { approved: true, command: commandString.trim(), exitCode: result.exitCode, output }
+})
+
+ipcMain.handle('nova:cancel-agent-command', async (event, projectId, commandId) => {
+  guardProjectAction(event, projectId)
+  const command = activeAgentCommands.get(commandId)
+  if (!command || command.projectId !== projectId) return false
+  command.cancel()
+  return true
 })
 
 ipcMain.handle('nova:list-project-tests', async (event, projectId) => {

@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('novaDesktop', {
   gitDiff: (projectId, path, staged) => ipcRenderer.invoke('nova:git-diff', projectId, path, staged),
   gitLog: (projectId, limit) => ipcRenderer.invoke('nova:git-log', projectId, limit),
   runTerminalCommand: (projectId, command) => ipcRenderer.invoke('nova:run-terminal-command', projectId, command),
+  runAgentCommand: (projectId, command, timeoutSeconds, commandId) => ipcRenderer.invoke('nova:run-agent-command', projectId, command, timeoutSeconds, commandId),
+  cancelAgentCommand: (projectId, commandId) => ipcRenderer.invoke('nova:cancel-agent-command', projectId, commandId),
   sanitizeProjectText: (projectId, text) => ipcRenderer.invoke('nova:sanitize-project-text', projectId, text),
   indexProject: (projectId) => ipcRenderer.invoke('nova:index-project', projectId),
   getWorkspaceIntelligence: (projectId) => ipcRenderer.invoke('nova:get-workspace-intelligence', projectId),

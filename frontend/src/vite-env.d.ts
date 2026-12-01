@@ -98,6 +98,8 @@ declare global {
       gitDiff: (projectId: string, path?: string, staged?: boolean) => Promise<{ exitCode: number | null; diff: string }>
       gitLog: (projectId: string, limit?: number) => Promise<{ exitCode: number | null; commits: string[]; raw: string }>
       runTerminalCommand: (projectId: string, command: string) => Promise<{ approved: boolean; command?: string; exitCode: number | null; output: string }>
+      runAgentCommand: (projectId: string, command: string, timeoutSeconds: number, commandId: string) => Promise<{ approved: boolean; command?: string; exitCode: number | null; output: string }>
+      cancelAgentCommand: (projectId: string, commandId: string) => Promise<boolean>
       sanitizeProjectText: (projectId: string, text: string) => Promise<string>
       indexProject: (projectId: string) => Promise<{ name: string; fileCount: number; files: ProjectFile[] }>
       getWorkspaceIntelligence: (projectId: string) => Promise<WorkspaceIntelligence>

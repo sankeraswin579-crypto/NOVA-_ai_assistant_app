@@ -19,7 +19,7 @@ from .schemas import (
     ProjectTestExplanationRequest, RepositoryIndexRequest,
     WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
     CodingTaskCreate, CodingTaskPlanRequest, CodingTaskStepRequest, CodingTaskApprovalRequest,
-    CodingTaskRollbackRequest, CodingTaskReviewRequest, ProjectDiffReviewRequest,
+    CodingTaskRollbackRequest, CodingTaskReviewRequest, CodingTaskToolResultRequest, ProjectDiffReviewRequest,
     CodingTaskOut, CodingTaskEventOut, CheckpointOut,
 )
 from .agents.orchestrator import CodingAgentOrchestrator, review_diff_with_ai
@@ -105,6 +105,7 @@ def _get_or_create_conversation(
 def serialize_coding_task(task: CodingTask) -> dict:
     plan_data = json.loads(task.plan) if task.plan else []
     proposals_data = json.loads(task.proposals) if task.proposals else {}
+    execution_state = json.loads(task.execution_state or "{}")
     if isinstance(proposals_data, dict):
         proposals_list = list(proposals_data.values())
     elif isinstance(proposals_data, list):
@@ -152,6 +153,8 @@ def serialize_coding_task(task: CodingTask) -> dict:
         "proposal_set_id": task.proposal_set_id,
         "summary": task.summary,
         "error_message": task.error_message,
+        "execution_state": execution_state,
+        "cloud_context_consent": task.cloud_context_consent,
         "created_at": task.created_at,
         "updated_at": task.updated_at,
         "events": events_list,
@@ -173,11 +176,15 @@ def root():
 
 @app.get("/api/health")
 def health():
+    capabilities = ["ollama-model-discovery"]
+    if settings.local_project_tools:
+        capabilities.extend(["coding-agent", "approval-gated-command-execution"])
     return {
         "status": "ok",
         "mode": settings.ai_default_mode,
         "model_configured": bool(settings.ollama_model),
-        "capabilities": ["ollama-model-discovery"],
+        "local_project_tools": settings.local_project_tools,
+        "capabilities": capabilities,
     }
 
 @app.get("/api/ai/providers")
@@ -728,16 +735,34 @@ async def upload_document(file: UploadFile = File(...), db: Session = Depends(ge
 
 # ─── Autonomous Coding Tasks ────────────────────────────────────────────────
 
+_CLOUD_CAPABLE_MODES = {"cloud-only", "automatic", "local-first", "cloud-first"}
+
+
+def _require_coding_task_cloud_consent(task: CodingTask, mode: str) -> None:
+    if mode in _CLOUD_CAPABLE_MODES and not task.cloud_context_consent:
+        raise HTTPException(
+            403,
+            "This mode may send project context to a cloud AI provider. Recreate the task with cloud-context consent enabled.",
+        )
+
+
 @app.post("/api/coding-tasks", response_model=dict)
 def create_coding_task(payload: CodingTaskCreate, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
     if _contains_sensitive_project_value(payload.task):
         raise HTTPException(422, "Task description cannot contain credentials or secrets.")
+    try:
+        workspace_path = Path(payload.workspace_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(422, "Selected project workspace does not exist or cannot be resolved.") from error
+    if not workspace_path.is_dir():
+        raise HTTPException(422, "Selected project workspace must be an existing directory.")
     orchestrator = CodingAgentOrchestrator(db)
     task = orchestrator.create_task(
         task_text=payload.task,
         project_name=payload.project_name,
-        workspace_path=payload.workspace_path,
+        workspace_path=str(workspace_path),
+        cloud_context_consent=payload.cloud_context_consent,
     )
     return serialize_coding_task(task)
 
@@ -761,6 +786,10 @@ def get_coding_task(task_id: int, request: Request, db: Session = Depends(get_db
 @app.post("/api/coding-tasks/{task_id}/plan")
 async def plan_coding_task(task_id: int, payload: CodingTaskPlanRequest, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
+    task_record = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task_record:
+        raise HTTPException(404, "Coding task not found.")
+    _require_coding_task_cloud_consent(task_record, payload.mode or settings.ai_default_mode)
     orchestrator = CodingAgentOrchestrator(db)
     try:
         task = await orchestrator.initialize_and_plan(
@@ -781,6 +810,12 @@ async def plan_coding_task(task_id: int, payload: CodingTaskPlanRequest, request
 async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request: Request, db: Session = Depends(get_db)):
     """Stream autonomous execution events over SSE."""
     require_local_agent_tools(request)
+    task_record = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task_record:
+        raise HTTPException(404, "Coding task not found.")
+    _require_coding_task_cloud_consent(task_record, payload.mode or settings.ai_default_mode)
+    if payload.auto_apply:
+        raise HTTPException(422, "Automatic file application is disabled. Review and approve each proposed change explicitly.")
 
     async def event_stream():
         events_queue: list[dict] = []
@@ -835,6 +870,66 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
     )
 
 
+@app.post("/api/coding-tasks/{task_id}/tool-result")
+def submit_coding_task_tool_result(
+    task_id: int,
+    payload: CodingTaskToolResultRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    require_local_agent_tools(request)
+    task = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Coding task not found.")
+    state = json.loads(task.execution_state or "{}")
+    pending = state.get("pending_approval")
+    if task.status != "awaiting_approval" or not pending:
+        raise HTTPException(409, "This coding task has no command awaiting approval.")
+    if pending.get("approval_id") != payload.approval_id:
+        raise HTTPException(409, "The command approval request is stale or does not match this task.")
+    if payload.approved and payload.exit_code is None:
+        raise HTTPException(422, "Approved command results must include an exit code.")
+
+    command = pending.get("parameters", {}).get("command", "")
+    output = "[sensitive output omitted]" if _contains_sensitive_project_value(payload.output) else payload.output
+    succeeded = payload.approved and payload.exit_code == 0
+    result_record = {
+        "iteration": state.get("iteration", 0),
+        "tool": "run_command",
+        "parameters": pending.get("parameters", {}),
+        "status": "success" if succeeded else "error",
+        "output": {
+            "command": command,
+            "returncode": payload.exit_code if payload.approved else None,
+            "output": output,
+        },
+        "error": None if succeeded else (
+            f"Command exited with code {payload.exit_code}." if payload.approved
+            else "User rejected command execution."
+        ),
+    }
+    state.setdefault("tool_history", []).append(result_record)
+    state["pending_approval"] = None
+    task.execution_state = json.dumps(state)
+    task.status = "executing"
+    task.error_message = None
+    task.summary = None
+    orchestrator = CodingAgentOrchestrator(db)
+    orchestrator._record_event(
+        task.id,
+        int(state.get("iteration", 0)),
+        "user" if not payload.approved else "desktop",
+        "tool_result" if payload.approved else "tool_rejected",
+        f"{'Command completed' if payload.approved else 'Command rejected'}: {command}",
+        tool_name="run_command",
+        tool_input=json.dumps(pending.get("parameters", {})),
+        tool_output=json.dumps(result_record["output"]),
+    )
+    db.commit()
+    db.refresh(task)
+    return serialize_coding_task(task)
+
+
 @app.post("/api/coding-tasks/{task_id}/approve")
 def approve_coding_task(task_id: int, payload: CodingTaskApprovalRequest, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
@@ -873,6 +968,10 @@ def cancel_coding_task(task_id: int, request: Request, db: Session = Depends(get
 @app.post("/api/coding-tasks/{task_id}/review")
 async def review_coding_task(task_id: int, payload: CodingTaskReviewRequest, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
+    task_record = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task_record:
+        raise HTTPException(404, "Coding task not found.")
+    _require_coding_task_cloud_consent(task_record, payload.mode or settings.ai_default_mode)
     orchestrator = CodingAgentOrchestrator(db)
     try:
         return await orchestrator.review_task_proposals(
@@ -890,6 +989,8 @@ async def review_coding_task(task_id: int, payload: CodingTaskReviewRequest, req
 @app.post("/api/projects/review-diff")
 async def review_project_diff(payload: ProjectDiffReviewRequest, request: Request):
     require_local_agent_tools(request)
+    if (payload.mode or settings.ai_default_mode) in _CLOUD_CAPABLE_MODES and not payload.cloud_context_consent:
+        raise HTTPException(403, "Cloud-context consent is required before sending this project diff to a cloud AI provider.")
     if _contains_sensitive_project_value(payload.diff):
         raise HTTPException(422, "Diff contains sensitive credentials or secrets.")
     try:

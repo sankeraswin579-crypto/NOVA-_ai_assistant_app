@@ -1,9 +1,12 @@
+import asyncio
 import json
 from pathlib import Path
 import subprocess
 
 from app.agents.tool_registry import ToolRegistry
 from app.agents.tool_schemas import RunCommandInput
+from app.agents.execution_loop import ExecutionLoop
+from app.agents.task_context import TaskContext
 from app.workspace.checkpoint_manager import (
     apply_proposals_atomically,
     prepare_checkpoint_manifest,
@@ -76,20 +79,50 @@ def test_tool_registry_patch_errors_and_delete_file(tmp_path):
     assert sec.status == "error"
 
 
-def test_run_command_rejects_injection_and_runs_allowlisted_check(tmp_path):
+def test_run_command_rejects_injection_and_requires_desktop_approval(tmp_path):
     with pytest.raises(ValidationError):
         RunCommandInput(command="pytest && whoami")
+    with pytest.raises(ValidationError):
+        RunCommandInput(command="pytest & whoami")
 
     registry = ToolRegistry(str(tmp_path))
     blocked = registry.execute("run_command", {"command": "curl https://example.com"})
     assert blocked.status == "error"
     assert "allow-list" in blocked.error
 
-    sample = tmp_path / "ok.py"
-    sample.write_text("value = 42\n", encoding="utf-8")
+    push = registry.execute("run_command", {"command": "git push"})
+    assert push.status == "error"
+    assert "allow-list" in push.error
+
     res = registry.execute("run_command", {"command": "python -m py_compile ok.py"})
-    assert res.status == "success"
-    assert res.output["returncode"] == 0
+    assert res.status == "approval_required"
+    assert res.output == {"command": "python -m py_compile ok.py", "timeout": 60}
+
+
+def test_execution_loop_cancels_an_in_flight_provider_request(monkeypatch, tmp_path):
+    async def blocked_generation(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", blocked_generation)
+    cancellation_checks = 0
+
+    def should_cancel():
+        nonlocal cancellation_checks
+        cancellation_checks += 1
+        return cancellation_checks > 1
+
+    context = TaskContext(1, "Inspect this project", "temporary", str(tmp_path))
+    loop = ExecutionLoop(
+        context,
+        ToolRegistry(str(tmp_path)),
+        should_cancel=should_cancel,
+    )
+
+    should_continue = asyncio.run(loop.step())
+
+    assert should_continue is False
+    assert context.status == "cancelled"
+    assert context.summary == "Task cancelled by user."
 
 
 def test_checkpoint_apply_and_rollback_round_trip(tmp_path):

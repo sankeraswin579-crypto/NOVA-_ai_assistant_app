@@ -6,7 +6,7 @@ def _utcnow():
     deprecation of ``datetime.utcnow`` when used as a SQLAlchemy column default."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Boolean, Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.orm import relationship
 from .database import Base
 
@@ -84,6 +84,8 @@ class CodingTask(Base):
     status = Column(String(40), nullable=False, default="queued")
     plan = Column(Text, nullable=False, default="[]")
     proposals = Column(Text, nullable=False, default="{}")
+    execution_state = Column(Text, nullable=False, default="{}")
+    cloud_context_consent = Column(Boolean, nullable=False, default=False)
     proposal_set_id = Column(String(64), nullable=True)
     summary = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)

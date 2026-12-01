@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -503,33 +502,12 @@ class ToolRegistry:
                     f"Permitted prefixes: {', '.join(ALLOWED_COMMAND_PREFIXES)}"
                 ),
             )
-        try:
-            parts = shlex.split(cmd, posix=(os.name != "nt"))
-            if os.name == "nt":
-                parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in parts]
-            if not parts:
-                raise ValueError("Empty command.")
-            returncode, output = self._run_subprocess(parts, validated.timeout)
-            return ToolResult(
-                tool="run_command",
-                status="success" if returncode == 0 else "error",
-                output={"command": cmd, "returncode": returncode, "output": output},
-                error=None if returncode == 0 else f"Command exited with code {returncode}: {output[:400]}",
-            )
-        except subprocess.TimeoutExpired:
-            return ToolResult(
-                tool="run_command",
-                status="error",
-                output=None,
-                error=f"Command '{cmd}' timed out after {validated.timeout}s.",
-            )
-        except (OSError, ValueError, FileNotFoundError) as err:
-            return ToolResult(
-                tool="run_command",
-                status="error",
-                output=None,
-                error=str(err),
-            )
+        return ToolResult(
+            tool="run_command",
+            status="approval_required",
+            output={"command": cmd, "timeout": validated.timeout},
+            error="This command must be approved and run by Nova Desktop.",
+        )
 
     def _execute_git_status(self, params: dict[str, Any]) -> ToolResult:
         validated = GitStatusInput.model_validate(params)

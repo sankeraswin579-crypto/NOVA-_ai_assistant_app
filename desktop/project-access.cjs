@@ -882,7 +882,6 @@ const READONLY_TERMINAL_PREFIXES = [
   'git status',
   'git diff',
   'git log',
-  'git branch',
   'git show',
   'python --version',
   'node --version',
@@ -896,18 +895,62 @@ const ALLOWED_TERMINAL_BINARIES = new Set([
   'node',
   'python',
   'pytest',
-  'pip',
   'cargo',
   'go',
-  'powershell',
-  'pwsh',
 ])
+
+const AGENT_COMMAND_PREFIXES = [
+  'pytest',
+  'python -m pytest',
+  'python -m unittest',
+  'python -m py_compile',
+  'python -m mypy',
+  'python -m ruff',
+  'python -m flake8',
+  'npm test',
+  'npm run test',
+  'npm run build',
+  'npm run lint',
+  'npm run typecheck',
+  'npx tsc',
+  'npx vitest',
+  'npx jest',
+  'node --test',
+  'cargo test',
+  'cargo check',
+  'go test',
+  'git status',
+  'git diff',
+  'git log',
+  'git branch',
+  'git commit',
+  'git show',
+]
+
+function validateGitCommand(args) {
+  const subcommand = (args[0] || '').toLowerCase()
+  if (!['status', 'diff', 'log', 'branch', 'commit', 'show'].includes(subcommand)) {
+    throw new Error(`Git subcommand '${subcommand || '(empty)'}' is not permitted.`)
+  }
+  if (subcommand === 'branch') {
+    if (args.length === 1) return
+    const name = args[1]
+    if (args.length !== 2 || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(name) || name.includes('..') || name.endsWith('/')) {
+      throw new Error('Only listing branches or creating one new branch is permitted; branch deletion and option flags are blocked.')
+    }
+  }
+  if (subcommand === 'commit') {
+    if (args.length !== 3 || args[1] !== '-m' || !args[2].trim()) {
+      throw new Error('Only `git commit -m "message"` is permitted; amend, reset, and other commit options are blocked.')
+    }
+  }
+}
 
 function splitCommandArgs(commandString) {
   if (typeof commandString !== 'string' || !commandString.trim() || commandString.length > 1000) {
     throw new Error('Enter a valid command (max 1,000 characters).')
   }
-  if (/[;&|`$><\r\n]/.test(commandString)) {
+  if (/[;&|`$><%!\^\u0000\r\n]/.test(commandString)) {
     throw new Error('Shell chaining, pipes, and redirections are not permitted.')
   }
   const args = []
@@ -937,9 +980,19 @@ function splitCommandArgs(commandString) {
   if (!ALLOWED_TERMINAL_BINARIES.has(binary)) {
     throw new Error(`Command '${args[0]}' is not permitted. Supported: ${[...ALLOWED_TERMINAL_BINARIES].join(', ')}`)
   }
+  if (binary === 'git') validateGitCommand(args.slice(1))
   const normalized = commandString.trim().toLowerCase()
   const isReadOnly = READONLY_TERMINAL_PREFIXES.some(prefix => normalized === prefix || normalized.startsWith(`${prefix} `))
   return { executable: args[0], binary, args: args.slice(1), isReadOnly }
+}
+
+function validateAgentCommand(commandString) {
+  const parsed = splitCommandArgs(commandString)
+  const normalized = commandString.trim()
+  if (!AGENT_COMMAND_PREFIXES.some(prefix => normalized === prefix || normalized.startsWith(`${prefix} `))) {
+    throw new Error('This development command is not on Nova’s agent allow-list.')
+  }
+  return parsed
 }
 
 function parseGitStatusOutput(rawOutput) {
@@ -989,6 +1042,7 @@ module.exports = {
   searchWorkspace,
   splitCommandArgs,
   testEnvironment,
+  validateAgentCommand,
   validateProposedChange,
   retrieveRelevantFiles,
 }

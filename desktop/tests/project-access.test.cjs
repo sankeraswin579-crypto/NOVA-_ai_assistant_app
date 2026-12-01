@@ -223,10 +223,17 @@ test('terminal command parser enforces allowlist, read-only classification, and 
   assert.equal(ro.isReadOnly, true)
   assert.deepEqual(ro.args, ['status', '--short'])
 
-  const rw = access.splitCommandArgs('powershell -Command "Get-Date"')
-  assert.equal(rw.binary, 'powershell')
+  const rw = access.splitCommandArgs('git branch feature/demo')
+  assert.equal(rw.binary, 'git')
   assert.equal(rw.isReadOnly, false)
-  assert.deepEqual(rw.args, ['-Command', 'Get-Date'])
+  assert.deepEqual(rw.args, ['branch', 'feature/demo'])
+  assert.throws(() => access.splitCommandArgs('git branch -D main'), /branch deletion/)
+  assert.throws(() => access.splitCommandArgs('powershell -Command "Get-Date"'), /not permitted/)
+  assert.deepEqual(
+    access.validateAgentCommand('npm run build').args,
+    ['run', 'build'],
+  )
+  assert.throws(() => access.validateAgentCommand('git push'), /not permitted/)
 
   assert.throws(() => access.splitCommandArgs('git status && rm -rf /'), /not permitted/)
   assert.throws(() => access.splitCommandArgs('pytest | findstr fail'), /not permitted/)

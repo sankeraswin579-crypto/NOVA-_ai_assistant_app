@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowUp, Bot, Check, ChevronDown, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, ArrowUp, Bot, Check, ChevronDown, Code2, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
 import {
   ApiError, api, apiAtBaseUrl, discoverOllamaModels, getApiBaseUrl, getCloudApiBaseUrl,
   isLocalApiBaseUrl, isNovaDesktopApp, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl,
@@ -10,6 +10,7 @@ import AgentCommandCenter from './AgentCommandCenter'
 import CodingAgentPanel from './CodingAgentPanel'
 import { resolveChatRoute, type ChatRoute, type ProviderMode } from './providerRouting'
 import MarkdownMessage from './MarkdownMessage'
+import { buildCodingAgentTask, isCodingIntent } from './codingIntent'
 
 type Note = { id: number; title: string; content: string; updated_at: string }
 type Conversation = { id: number; title: string; created_at: string; messages?: { role: string; content: string }[] }
@@ -85,6 +86,7 @@ export default function App() {
   const [writerTone, setWriterTone] = useState('professional')
   const [writerDocumentIds, setWriterDocumentIds] = useState<number[]>([])
   const [writerSources, setWriterSources] = useState<{ filename: string; chunk: number }[]>([])
+  const clearPendingAgentPrompt = useCallback(() => setPendingAgentPrompt(''), [])
   useEffect(() => { void getApiBaseUrl().then(setApiUrl) }, [])
   useEffect(() => {
     localStorage.setItem('nova-provider-mode', providerMode)
@@ -203,9 +205,21 @@ export default function App() {
     setAiConnection('')
   }
 
+  function openCodingAgent(prompt = '') {
+    setPendingAgentPrompt(prompt.trim() ? buildCodingAgentTask(messages, prompt) : '')
+    if (prompt.trim()) setInput('')
+    setAgentTab('coder')
+    setView('agents')
+  }
+
   async function sendMessage(text = input) {
     const value = text.trim()
     if (!value || busy || checkingConnection) return
+    if (isCodingIntent(value)) {
+      setInput('')
+      openCodingAgent(value)
+      return
+    }
     const generation = providerGeneration.current
     if (projectContext) {
       if (providerMode === 'cloud-only') {
@@ -561,8 +575,8 @@ export default function App() {
     </aside>
     <main className="main-area">
       <header className="topbar">
-        <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{view==='chat'?'AI Assistant':view==='project'?'Project Explorer':view==='agents'?'Agent Command Center':view==='notes'?'Notes':view==='documents'?'Knowledge files':'AI Autobots'}</strong></div>
-        <div className="top-actions"><div className={`connection ${online?'connected':''}`}>{online?<Wifi size={14}/>:<WifiOff size={14}/>} {online?'API connected':'API disconnected'}</div><label className="flex items-center gap-2 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300"><span>Provider</span><select aria-label="AI provider mode" className="bg-transparent text-slate-100 outline-none" value={providerMode} disabled={busy||botBusy} onChange={event=>changeProviderMode(event.target.value)}><option value="local-only">Local Only</option><option value="cloud-only">Cloud Only</option><option value="automatic">Automatic</option></select></label><div className="ai-runtime-pill" title={activeAI || 'No AI response yet'}><span className={aiOnline===false?'offline-dot':providerMode==='local-only'?'local-dot':'cloud-dot'}/>{aiOnline===false?'AI offline':activeAI || (providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic')}</div><button className="icon-button" title="Settings" onClick={()=>setShowSettings(true)}><Settings2 size={17}/></button></div>
+        <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{view==='chat'?'AI Assistant':view==='project'?'Project Explorer':view==='agents'?(agentTab==='coder'?'Coding Agent':'Agent Command Center'):view==='notes'?'Notes':view==='documents'?'Knowledge files':'AI Autobots'}</strong></div>
+        <div className="top-actions"><div className={`connection ${online?'connected':''}`}>{online?<Wifi size={14}/>:<WifiOff size={14}/>} {online?'API connected':'API disconnected'}</div><label className="flex items-center gap-2 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300"><span>Mode</span><select aria-label="Workspace mode" className="bg-transparent text-slate-100 outline-none" value={view==='agents'&&agentTab==='coder'?'coding-agent':'normal-chat'} onChange={event=>event.target.value==='coding-agent'?openCodingAgent(input):setView('chat')}><option value="normal-chat">Normal Chat</option><option value="coding-agent">Coding Agent</option></select></label>{view==='chat'&&<><button className="subtle-button" onClick={()=>openCodingAgent(input)} title="Switch to the local coding agent"><Code2 size={14}/> Switch to Coding Agent</button><button className="subtle-button" onClick={()=>{setAgentTab('command');setView('agents')}} title="Open the Agent Command Center"><Users size={14}/> Agent Center</button></>}<label className="flex items-center gap-2 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300"><span>Provider</span><select aria-label="AI provider mode" className="bg-transparent text-slate-100 outline-none" value={providerMode} disabled={busy||botBusy} onChange={event=>changeProviderMode(event.target.value)}><option value="local-only">Local Only</option><option value="cloud-only">Cloud Only</option><option value="automatic">Automatic</option></select></label><div className="ai-runtime-pill" title={activeAI || 'No AI response yet'}><span className={aiOnline===false?'offline-dot':providerMode==='local-only'?'local-dot':'cloud-dot'}/>{aiOnline===false?'AI offline':activeAI || (providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic')}</div><button className="icon-button" title="Settings" onClick={()=>setShowSettings(true)}><Settings2 size={17}/></button></div>
       </header>
       {view==='chat' && <section className="chat-view">
         {messages.length===0 ? <div className="welcome">
@@ -597,12 +611,13 @@ export default function App() {
           </div>
           {agentTab === 'coder' && (
             <CodingAgentPanel
-              apiBase={apiUrl}
+              apiBase={LOCAL_API_BASE_URL}
               project={projectSelection}
+              providerMode={providerMode}
               onChooseProject={() => void chooseProject()}
               onRefreshProject={refreshProject}
               initialTask={pendingAgentPrompt}
-              onClearInitialTask={() => setPendingAgentPrompt('')}
+              onClearInitialTask={clearPendingAgentPrompt}
             />
           )}
           {agentTab === 'command' && (

@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, inspect
 from app.database import Base, LEGACY_COLUMNS, _get_alembic_config, ensure_schema
 from app.models import Conversation, Message, Note  # noqa: F401  (register tables on Base)
 
-HEAD_REVISION = "0002_coding_tasks"
+HEAD_REVISION = "0003_coding_execution_state"
 
 
 def _tables(database_path):
@@ -74,6 +74,8 @@ def test_creates_the_full_schema_on_an_empty_database(tmp_path):
     assert {"project_key", "architecture_brief", "conventions", "decisions", "known_issues", "index_json"} <= memory_columns
     memory_indexes = {index["name"] for index in inspector.get_indexes("project_memory")}
     assert "ix_project_memory_project_key" in memory_indexes
+    coding_columns = {column["name"] for column in inspector.get_columns("coding_tasks")}
+    assert {"execution_state", "cloud_context_consent"} <= coding_columns
 
 
 def test_upgrades_a_legacy_create_all_database_without_losing_data(tmp_path):

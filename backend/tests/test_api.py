@@ -18,6 +18,14 @@ def test_health():
     assert response.json()["status"] == "ok"
     assert "ollama-model-discovery" in response.json()["capabilities"]
 
+def test_health_reports_local_coding_tool_availability(monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json()["local_project_tools"] is True
+    assert "coding-agent" in response.json()["capabilities"]
+    assert "approval-gated-command-execution" in response.json()["capabilities"]
+
 def test_create_and_list_note():
     response = client.post("/api/notes", json={"title": "Test note", "content": "Hello Nova"})
     assert response.status_code == 200

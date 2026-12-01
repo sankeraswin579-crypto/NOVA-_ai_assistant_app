@@ -201,35 +201,43 @@ class CodingTaskCreate(BaseModel):
     task: str = Field(min_length=1, max_length=10000)
     project_name: str = Field(default="", max_length=255)
     workspace_path: str = Field(min_length=1, max_length=2000)
+    cloud_context_consent: bool = False
 
 class CodingTaskPlanRequest(BaseModel):
     workspace_summary: str = Field(default="", max_length=20000)
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
 
 class CodingTaskStepRequest(BaseModel):
     max_iterations: int = Field(default=12, ge=1, le=30)
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
     auto_apply: bool = False
     workspace_summary: str = Field(default="", max_length=20000)
 
 class CodingTaskReviewRequest(BaseModel):
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
 
 class ProjectDiffReviewRequest(BaseModel):
     diff: str = Field(min_length=1, max_length=80000)
     goal: str = Field(default="Review workspace changes", max_length=4000)
-    mode: Literal["local-only", "local-first", "cloud-first"] | None = None
+    mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
+    cloud_context_consent: bool = False
 
 class CodingTaskApprovalRequest(BaseModel):
     approved_paths: list[str] | None = None
+
+class CodingTaskToolResultRequest(BaseModel):
+    approval_id: str = Field(min_length=16, max_length=128)
+    approved: bool
+    exit_code: int | None = None
+    output: str = Field(default="", max_length=12000)
 
 class CodingTaskRollbackRequest(BaseModel):
     checkpoint_id: str | None = None
@@ -268,6 +276,8 @@ class CodingTaskOut(BaseModel):
     proposal_set_id: str | None = None
     summary: str | None = None
     error_message: str | None = None
+    execution_state: dict[str, Any] = Field(default_factory=dict)
+    cloud_context_consent: bool = False
     created_at: datetime
     updated_at: datetime
     events: list[CodingTaskEventOut] = []

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, ChevronRight, FileCode, FolderOpen, Play, RefreshCw, RotateCcw, Search, Shield, Terminal, X, Zap } from 'lucide-react'
-import { api, streamApi } from './api'
+import { apiAtBaseUrl, isNovaDesktopApp, streamApi } from './api'
+import type { ProviderMode } from './providerRouting'
 import './CodingAgentPanel.css'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -48,6 +49,16 @@ type CodingTask = {
   checkpoints?: Checkpoint[]
   summary?: string
   error_message?: string
+  execution_state?: {
+    provider?: string | null
+    model?: string | null
+    pending_approval?: {
+      approval_id: string
+      tool: string
+      parameters: { command?: string; timeout?: number }
+    } | null
+  }
+  cloud_context_consent?: boolean
   events: AgentEvent[]
   created_at: string
 }
@@ -78,6 +89,7 @@ type ProjectSelection = {
 
 type CodingAgentPanelProps = {
   apiBase: string
+  providerMode: ProviderMode
   project?: ProjectSelection | null
   onChooseProject?: () => void
   onRefreshProject?: () => Promise<void>
@@ -131,6 +143,7 @@ export function DiffViewer({ diff }: { diff: string }) {
 
 export default function CodingAgentPanel({
   apiBase,
+  providerMode,
   project,
   onChooseProject,
   onRefreshProject,
@@ -139,12 +152,18 @@ export default function CodingAgentPanel({
 }: CodingAgentPanelProps) {
   const [task, setTask] = useState('')
   const [projectName, setProjectName] = useState('')
-  const [workspacePath, setWorkspacePath] = useState('')
-  const [mode, setMode] = useState<'local-only' | 'local-first' | 'cloud-first'>('local-only')
-  const [autoApply, setAutoApply] = useState(true)
+  const [cloudContextConsent, setCloudContextConsent] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [activeCommandId, setActiveCommandId] = useState<string | null>(null)
+  const cancelRequested = useRef(false)
   const [reviewBusy, setReviewBusy] = useState(false)
   const [currentTask, setCurrentTask] = useState<CodingTask | null>(null)
+  const [taskProvider, setTaskProvider] = useState('')
+  const [agentAvailability, setAgentAvailability] = useState<{ ready: boolean; message: string }>({
+    ready: false,
+    message: 'Checking local agent services…',
+  })
+  const [agentProviderStatus, setAgentProviderStatus] = useState('Checking local AI provider…')
   const [liveEvents, setLiveEvents] = useState<{ type: string; data: any }[]>([])
   const [approvedPaths, setApprovedPaths] = useState<Set<string>>(new Set())
   const [expandedProposal, setExpandedProposal] = useState<string | null>(null)
@@ -159,7 +178,6 @@ export default function CodingAgentPanel({
   useEffect(() => {
     if (project) {
       setProjectName(project.name)
-      if (project.rootPath) setWorkspacePath(project.rootPath)
     }
   }, [project?.name, project?.rootPath])
 
@@ -176,8 +194,63 @@ export default function CodingAgentPanel({
   // Load task history
   useEffect(() => {
     if (!apiBase) return
-    api<CodingTask[]>('/api/coding-tasks').then(setTasks).catch(() => {})
+    if (!isNovaDesktopApp()) return
+    apiAtBaseUrl<CodingTask[]>(apiBase, '/api/coding-tasks')
+      .then(setTasks)
+      .catch(error => setError(error instanceof Error ? error.message : 'Could not load coding-task history.'))
   }, [apiBase, currentTask?.status])
+
+  useEffect(() => {
+    if (!isNovaDesktopApp()) {
+      setAgentAvailability({ ready: false, message: 'Local coding tools require Nova Desktop.' })
+      setAgentProviderStatus('Local coding providers require Nova Desktop.')
+      return
+    }
+    let active = true
+    apiAtBaseUrl<{ status: string; local_project_tools: boolean; capabilities: string[] }>(apiBase, '/api/health')
+      .then(health => {
+        if (!active) return
+        const ready = health.status === 'ok'
+          && health.local_project_tools
+          && health.capabilities.includes('coding-agent')
+          && health.capabilities.includes('approval-gated-command-execution')
+        setAgentAvailability({
+          ready,
+          message: ready
+            ? 'Local Nova API and approval-gated agent tools are available.'
+            : 'Local API is reachable, but local coding tools are disabled in this backend.',
+        })
+      })
+      .catch(error => {
+        if (active) setAgentAvailability({
+          ready: false,
+          message: error instanceof Error ? `Local coding backend unavailable: ${error.message}` : 'Local coding backend unavailable.',
+        })
+      })
+    return () => { active = false }
+  }, [apiBase])
+
+  useEffect(() => {
+    if (!isNovaDesktopApp()) return
+    let active = true
+    const providers = providerMode === 'automatic' ? ['ollama', 'gemini'] : [
+      providerMode === 'local-only' ? 'ollama' : 'gemini',
+    ]
+    Promise.all(providers.map(async provider => {
+      try {
+        const status = await apiAtBaseUrl<{ available: boolean; message: string }>(
+          apiBase,
+          `/api/ai/providers/${provider}/health`,
+        )
+        return `${provider}: ${status.available ? 'available' : 'unavailable'} — ${status.message}`
+      } catch (error) {
+        return `${provider}: unavailable — ${error instanceof Error ? error.message : 'health check failed'}`
+      }
+    })).then(statuses => {
+      if (active) setAgentProviderStatus(statuses.join(' · '))
+    })
+    return () => { active = false }
+  }, [apiBase, providerMode])
 
   // Auto-scroll logs
   useEffect(() => {
@@ -197,66 +270,81 @@ export default function CodingAgentPanel({
     setApprovedPaths(new Set(currentTask.proposals.map(p => p.path)))
   }
 
+  async function runTask(taskId: number, workspaceSummary: string) {
+    await streamApi(
+      `/api/coding-tasks/${taskId}/run`,
+      { mode: providerMode, max_iterations: 30, auto_apply: false, workspace_summary: workspaceSummary },
+      event => {
+        const eventType = event.type || (event as any).event_type || 'status'
+        setLiveEvents(events => [...events, { type: eventType, data: event }])
+        if (eventType === 'provider' && event.provider) {
+          setTaskProvider(`${event.provider}${event.model ? ` · ${event.model}` : ''}`)
+        }
+        if (eventType === 'task_update' && (event as any).task) {
+          const updated = (event as any).task as CodingTask
+          setCurrentTask(updated)
+          if (updated.execution_state?.provider) {
+            setTaskProvider(`${updated.execution_state.provider}${updated.execution_state.model ? ` · ${updated.execution_state.model}` : ''}`)
+          }
+          if (updated.proposals?.length) {
+            setExpandedProposal(updated.proposals[0].path)
+          }
+        }
+      },
+      apiBase,
+    )
+  }
+
   async function startAgent() {
-    if (!task.trim() || !workspacePath.trim()) return
+    if (!isNovaDesktopApp()) {
+      setError('Local project coding requires Nova Desktop. Hosted web chat does not have local file or command access.')
+      return
+    }
+    if (!agentAvailability.ready) {
+      setError(agentAvailability.message)
+      return
+    }
+    if (!project?.id || !project.rootPath || !task.trim()) {
+      setError('Choose a project workspace in Nova Desktop before starting a coding task.')
+      return
+    }
+    if (providerMode !== 'local-only' && !cloudContextConsent) {
+      setError('Enable cloud-context consent before using a mode that may send project context to Gemini.')
+      return
+    }
     setError('')
     setReview(null)
     setBusy(true)
     setLiveEvents([])
     setCurrentTask(null)
+    setTaskProvider('')
     setApprovedPaths(new Set())
+    cancelRequested.current = false
 
-    const workspaceSummary = project?.intelligence?.summary || ''
+    const workspaceSummary = project.intelligence?.summary || ''
 
     try {
-      const created = await api<CodingTask>('/api/coding-tasks', {
+      const created = await apiAtBaseUrl<CodingTask>(apiBase, '/api/coding-tasks', {
         method: 'POST',
         body: JSON.stringify({
           task: task.trim(),
-          project_name: projectName.trim() || project?.name || 'project',
-          workspace_path: workspacePath.trim(),
+          project_name: projectName.trim() || project.name || 'project',
+          workspace_path: project.rootPath,
+          cloud_context_consent: cloudContextConsent,
         }),
       })
       setCurrentTask(created)
 
       setLiveEvents(e => [...e, { type: 'status', data: { message: 'Formulating implementation plan…' } }])
-      const planned = await api<CodingTask>(`/api/coding-tasks/${created.id}/plan`, {
+      const planned = await apiAtBaseUrl<CodingTask>(apiBase, `/api/coding-tasks/${created.id}/plan`, {
         method: 'POST',
-        body: JSON.stringify({ mode, workspace_summary: workspaceSummary }),
+        body: JSON.stringify({ mode: providerMode, workspace_summary: workspaceSummary }),
       })
       setCurrentTask(planned)
       setLiveEvents(e => [...e, { type: 'status', data: { message: `Plan ready · ${planned.plan.length} steps` } }])
 
-      setLiveEvents(e => [
-        ...e,
-        {
-          type: 'status',
-          data: {
-            message: autoApply
-              ? 'Autonomous mode active (checkpointed edits + test verification)…'
-              : 'Safe proposal mode active (staging diffs for review)…',
-          },
-        },
-      ])
-      await streamApi(
-        `/api/coding-tasks/${planned.id}/run`,
-        { mode, max_iterations: 15, auto_apply: autoApply, workspace_summary: workspaceSummary },
-        (event) => {
-          const evType = event.type || (event as any).event_type || 'status'
-          setLiveEvents(e => [...e, { type: evType, data: event }])
-          if (evType === 'task_update' && (event as any).task) {
-            const updated: CodingTask = (event as any).task
-            setCurrentTask(updated)
-            if (updated.proposals?.length) {
-              setApprovedPaths(new Set(updated.proposals.map((p: Proposal) => p.path)))
-              setExpandedProposal(updated.proposals[0].path)
-            }
-          }
-        },
-      )
-      if (autoApply && onRefreshProject) {
-        await onRefreshProject()
-      }
+      setLiveEvents(e => [...e, { type: 'status', data: { message: 'Review-first mode: no project files are changed until you approve the proposed diffs.' } }])
+      await runTask(planned.id, workspaceSummary)
     } catch (err: any) {
       setError(err?.message || 'Agent failed')
     } finally {
@@ -269,11 +357,11 @@ export default function CodingAgentPanel({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/coding-tasks/${currentTask.id}/approve`, {
+      await apiAtBaseUrl(apiBase, `/api/coding-tasks/${currentTask.id}/approve`, {
         method: 'POST',
         body: JSON.stringify({ approved_paths: [...approvedPaths] }),
       })
-      const updated = await api<CodingTask>(`/api/coding-tasks/${currentTask.id}`)
+      const updated = await apiAtBaseUrl<CodingTask>(apiBase, `/api/coding-tasks/${currentTask.id}`)
       setCurrentTask(updated)
       setLiveEvents(e => [...e, { type: 'completed', data: { message: `Applied ${approvedPaths.size} file(s) with safety checkpoint.` } }])
       if (onRefreshProject) await onRefreshProject()
@@ -290,8 +378,8 @@ export default function CodingAgentPanel({
     setBusy(true)
     setError('')
     try {
-      await api(`/api/coding-tasks/${currentTask.id}/rollback`, { method: 'POST', body: JSON.stringify({}) })
-      const updated = await api<CodingTask>(`/api/coding-tasks/${currentTask.id}`)
+      await apiAtBaseUrl(apiBase, `/api/coding-tasks/${currentTask.id}/rollback`, { method: 'POST', body: JSON.stringify({}) })
+      const updated = await apiAtBaseUrl<CodingTask>(apiBase, `/api/coding-tasks/${currentTask.id}`)
       setCurrentTask(updated)
       setLiveEvents(e => [...e, { type: 'status', data: { message: 'Rolled back workspace to pre-task checkpoint.' } }])
       if (onRefreshProject) await onRefreshProject()
@@ -307,9 +395,9 @@ export default function CodingAgentPanel({
     setReviewBusy(true)
     setError('')
     try {
-      const result = await api<CodeReviewResult>(`/api/coding-tasks/${currentTask.id}/review`, {
+      const result = await apiAtBaseUrl<CodeReviewResult>(apiBase, `/api/coding-tasks/${currentTask.id}/review`, {
         method: 'POST',
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify({ mode: providerMode }),
       })
       setReview(result)
     } catch (err: any) {
@@ -322,16 +410,92 @@ export default function CodingAgentPanel({
   async function cancelTask() {
     if (!currentTask) return
     try {
-      await api(`/api/coding-tasks/${currentTask.id}/cancel`, { method: 'POST', body: '{}' })
+      cancelRequested.current = true
+      if (activeCommandId && project?.id) {
+        await window.novaDesktop?.cancelAgentCommand(project.id, activeCommandId)
+      }
+      await apiAtBaseUrl(apiBase, `/api/coding-tasks/${currentTask.id}/cancel`, { method: 'POST', body: '{}' })
       setCurrentTask(t => t ? { ...t, status: 'cancelled' } : t)
+      setActiveCommandId(null)
       setBusy(false)
     } catch (err: any) {
       setError(err?.message || 'Cancel failed')
     }
   }
 
+  async function submitCommandResult(
+    approved: boolean,
+    result?: { exitCode: number | null; output: string },
+  ) {
+    if (!currentTask) return
+    const pending = currentTask.execution_state?.pending_approval
+    if (!pending) return
+    const workspaceSummary = project?.intelligence?.summary || ''
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await apiAtBaseUrl<CodingTask>(
+        apiBase,
+        `/api/coding-tasks/${currentTask.id}/tool-result`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            approval_id: pending.approval_id,
+            approved,
+            exit_code: result?.exitCode ?? null,
+            output: result?.output || '',
+          }),
+        },
+      )
+      setCurrentTask(updated)
+      setLiveEvents(events => [...events, {
+        type: approved ? 'tool_result' : 'tool_rejected',
+        data: { message: approved ? `Command finished: ${pending.parameters.command}` : `Command rejected: ${pending.parameters.command}` },
+      }])
+      await runTask(updated.id, workspaceSummary)
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not submit the command result.')
+    } finally {
+      setActiveCommandId(null)
+      setBusy(false)
+    }
+  }
+
+  async function approvePendingCommand() {
+    const pending = currentTask?.execution_state?.pending_approval
+    if (!currentTask || !pending) return
+    if (!isNovaDesktopApp() || !project?.id || !window.novaDesktop?.runAgentCommand) {
+      setError('Approved development commands can only run in Nova Desktop with the selected project workspace.')
+      return
+    }
+    const commandId = window.crypto?.randomUUID?.() || `nova-agent-${currentTask.id}-${Date.now()}`
+    cancelRequested.current = false
+    setActiveCommandId(commandId)
+    setBusy(true)
+    setError('')
+    try {
+      const result = await window.novaDesktop.runAgentCommand(
+        project.id,
+        pending.parameters.command || '',
+        pending.parameters.timeout || 60,
+        commandId,
+      )
+      if (cancelRequested.current) return
+      await submitCommandResult(result.approved, {
+        exitCode: result.exitCode,
+        output: result.output,
+      })
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Command execution failed.')
+      setBusy(false)
+      setActiveCommandId(null)
+    }
+  }
+
   const isRunning = busy || currentTask?.status === 'executing' || currentTask?.status === 'planning'
   const awaitingApproval = currentTask?.status === 'awaiting_approval'
+  const pendingCommand = currentTask?.execution_state?.pending_approval
+  const resolvedProvider = taskProvider || 'provider selected at runtime'
   const hasActiveCheckpoint = Boolean(currentTask?.checkpoints?.some(cp => cp.status === 'active'))
   const hasUnappliedProposals = Boolean(currentTask?.proposals?.some(p => !p._applied_in_loop || p.action === 'delete'))
 
@@ -371,6 +535,9 @@ export default function CodingAgentPanel({
                 setReview(null)
                 setLiveEvents([])
                 setShowTaskList(false)
+                setTaskProvider(t.execution_state?.provider
+                  ? `${t.execution_state.provider}${t.execution_state.model ? ` · ${t.execution_state.model}` : ''}`
+                  : '')
                 setApprovedPaths(new Set(t.proposals.map(p => p.path)))
               }}
             >
@@ -392,6 +559,18 @@ export default function CodingAgentPanel({
                 <strong>Linked Workspace: {project.name}</strong>
                 <span>{project.rootPath} · {project.files.length} files indexed</span>
               </div>
+            </div>
+          )}
+          {!isNovaDesktopApp() && (
+            <div className="agent-error">
+              <AlertCircle size={14} />
+              <span>Local project inspection and execution require Nova Desktop. Hosted web chat remains available for cloud-only conversations.</span>
+            </div>
+          )}
+          {!project?.rootPath && isNovaDesktopApp() && (
+            <div className="agent-workspace-banner">
+              <FolderOpen size={14} />
+              <div><strong>Choose a project workspace to begin</strong><span>Nova can only inspect and modify the folder selected in this desktop session.</span></div>
             </div>
           )}
           <label className="intel-field">
@@ -416,36 +595,39 @@ export default function CodingAgentPanel({
               />
             </label>
             <label className="intel-field">
-              Workspace path (absolute)
+              Selected workspace
               <input
                 type="text"
-                placeholder="C:\Users\you\projects\my-app"
-                value={workspacePath}
-                onChange={e => setWorkspacePath(e.target.value)}
-                disabled={busy}
+                placeholder="Choose a project workspace"
+                value={project?.rootPath || ''}
+                readOnly
+                disabled={!project?.rootPath}
               />
             </label>
           </div>
-          <div className="agent-form-grid">
-            <label className="intel-field">
-              AI routing
-              <select value={mode} onChange={e => setMode(e.target.value as any)} disabled={busy}>
-                <option value="local-only">Local-only (Ollama)</option>
-                <option value="local-first">Local-first (fallback to cloud)</option>
-                <option value="cloud-first">Cloud-first</option>
-              </select>
-            </label>
-            <label className="intel-field">
-              Execution safety mode
-              <select value={autoApply ? 'auto' : 'review'} onChange={e => setAutoApply(e.target.value === 'auto')} disabled={busy}>
-                <option value="auto">Autonomous Edit & Verify (checkpoint + run tests)</option>
-                <option value="review">Review-First (stage diffs only until approved)</option>
-              </select>
-            </label>
+          <div className="agent-workspace-banner">
+            <Zap size={14} />
+            <div><strong>AI routing: {providerMode}</strong><span>{agentProviderStatus}</span></div>
           </div>
+          <div className={`agent-capability-status ${agentAvailability.ready ? 'ready' : 'unavailable'}`}>
+            <span className="agent-status-dot" />
+            <span>{agentAvailability.message}</span>
+            {project?.rootPath && <span>Workspace tools: file inspection, search, proposed edits, Git inspection; command execution requires native approval.</span>}
+          </div>
+          {providerMode !== 'local-only' && (
+            <label className="agent-cloud-consent">
+              <input
+                type="checkbox"
+                checked={cloudContextConsent}
+                onChange={event => setCloudContextConsent(event.target.checked)}
+                disabled={busy}
+              />
+              <span>I consent to sending this task, recent conversation context, and project summary to the configured cloud AI provider when routing requires it.</span>
+            </label>
+          )}
           <button
             className="primary-button"
-            disabled={busy || !task.trim() || !workspacePath.trim()}
+            disabled={busy || !task.trim() || !project?.rootPath || !isNovaDesktopApp() || !agentAvailability.ready}
             onClick={() => void startAgent()}
           >
             {busy ? <><Activity size={14} /> Running…</> : <><Play size={14} /> Start Coding Agent</>}
@@ -462,6 +644,7 @@ export default function CodingAgentPanel({
             <span className="agent-status-dot" style={{ background: statusColor(currentTask.status) }} />
             <strong>{currentTask.status.replace('_', ' ').toUpperCase()}</strong>
             <span className="agent-task-title-preview">{currentTask.task.slice(0, 60)}</span>
+            <span className="agent-provider-label">{providerMode} · {resolvedProvider}</span>
             <div style={{ flex: 1 }} />
             {isRunning && (
               <button className="subtle-button" onClick={() => void cancelTask()}>
@@ -472,6 +655,27 @@ export default function CodingAgentPanel({
               New task
             </button>
           </div>
+
+          {pendingCommand && (
+            <div className="agent-command-approval">
+              <div className="panel-title"><Shield size={14} /> Desktop approval required</div>
+              <p>Nova will execute this command only after you approve it in the native desktop dialog.</p>
+              <code>{pendingCommand.parameters.command}</code>
+              <div className="agent-approval-actions">
+                <button className="primary-button" disabled={busy || !project?.id} onClick={() => void approvePendingCommand()}>
+                  <Play size={14} /> Approve &amp; run
+                </button>
+                <button className="subtle-button" disabled={busy} onClick={() => void submitCommandResult(false)}>
+                  <X size={14} /> Reject
+                </button>
+                {activeCommandId && (
+                  <button className="subtle-button" onClick={() => void cancelTask()}>
+                    <X size={14} /> Cancel task
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Plan stepper */}
           {currentTask.plan.length > 0 && (

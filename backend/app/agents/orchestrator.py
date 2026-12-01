@@ -130,6 +130,7 @@ class CodingAgentOrchestrator:
         task_text: str,
         project_name: str,
         workspace_path: str,
+        cloud_context_consent: bool = False,
     ) -> CodingTask:
         """Initialize a new autonomous coding task record."""
         task = CodingTask(
@@ -139,10 +140,21 @@ class CodingAgentOrchestrator:
             status="queued",
             plan="[]",
             proposals="{}",
+            cloud_context_consent=cloud_context_consent,
+            execution_state="{}",
         )
         self.db.add(task)
         self.db.commit()
         self.db.refresh(task)
+        if cloud_context_consent:
+            self._record_event(
+                task.id,
+                0,
+                "user",
+                "cloud_context_consent",
+                "User consented to send task, conversation, and project context to the configured cloud AI provider.",
+            )
+            self.db.commit()
         return task
 
     def _resolve_workspace_summary(self, task: CodingTask, provided_summary: str = "") -> str:
@@ -287,6 +299,12 @@ class CodingAgentOrchestrator:
             proposals_dict = json.loads(task.proposals)
             if isinstance(proposals_dict, dict):
                 context.proposals = proposals_dict
+        execution_state = json.loads(task.execution_state or "{}")
+        context.iteration = int(execution_state.get("iteration", 0))
+        context.tool_history = execution_state.get("tool_history", [])
+        context.pending_approval = execution_state.get("pending_approval")
+        context.provider = execution_state.get("provider")
+        context.model = execution_state.get("model")
 
         registry = ToolRegistry(task.workspace_path, proposals_overlay=context.proposals)
         active_checkpoint: dict[str, Any] = {
@@ -342,6 +360,7 @@ class CodingAgentOrchestrator:
         task.status = context.status
         task.plan = json.dumps(context.plan)
         task.proposals = json.dumps(context.proposals)
+        task.execution_state = json.dumps(context.serialize_state())
         task.proposal_set_id = context.proposal_set_id
         task.summary = context.summary
         task.error_message = context.error_message

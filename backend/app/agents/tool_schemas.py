@@ -67,7 +67,7 @@ class GitLogInput(BaseModel):
     limit: int = Field(default=10, ge=1, le=50, description="Number of recent commits to display.")
 
 
-# Allow-listed command prefixes the agent may execute safely without shell injection
+# Allow-listed commands that Nova Desktop may execute after a native approval dialog.
 ALLOWED_COMMAND_PREFIXES = (
     "pytest",
     "python -m pytest",
@@ -92,10 +92,11 @@ ALLOWED_COMMAND_PREFIXES = (
     "git diff",
     "git log",
     "git branch",
+    "git commit",
     "git show",
 )
 
-FORBIDDEN_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
+FORBIDDEN_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "&", "%", "!", "^", "\0", "\n", "\r")
 
 
 class RunCommandInput(BaseModel):
@@ -129,7 +130,7 @@ class ToolCall(BaseModel):
 
 class ToolResult(BaseModel):
     tool: str
-    status: Literal["success", "error"]
+    status: Literal["success", "error", "approval_required"]
     output: Any
     error: str | None = None
     affected_paths: list[str] = Field(default_factory=list)
@@ -231,9 +232,10 @@ TOOL_DEFINITIONS = [
     {
         "name": "run_command",
         "description": (
-            "Execute an allow-listed test, build, lint, or git inspection command inside the workspace. "
-            "Permitted prefixes: pytest, python -m pytest/unittest/py_compile/mypy/ruff/flake8, "
-            "npm test, npm run build/lint/typecheck, npx tsc/vitest/jest, node --test, cargo test/check, go test, git status/diff/log/branch/show."
+            "Request native user approval to run an allow-listed development command inside the selected workspace. "
+            "Nova Desktop executes it only after approval. Supported commands include pytest, Python test/lint "
+            "commands, npm test/build/lint/typecheck, npx tsc/vitest/jest, node --test, cargo test/check, go test, "
+            "read-only git status/diff/log/show, and creating a branch or commit after approval."
         ),
         "parameters": {
             "type": "object",
