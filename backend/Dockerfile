@@ -17,3 +17,5 @@ COPY migrations ./migrations
 
 # Copy backend application
 COPY app ./app
+
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}"]
