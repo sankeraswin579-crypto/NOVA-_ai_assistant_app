@@ -205,4 +205,27 @@ describe('chat provider routing', () => {
 
     await expect(resolveChatRoute('local-only', 'installed-model')).rejects.toThrow(`Local Nova API at ${LOCAL_API_BASE_URL} is unavailable`)
   })
+
+  it('uses legacy cloud-first mode when the cloud API reports legacy default_mode', async () => {
+    vi.stubGlobal('window', {})
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/ai/providers/gemini/health')) {
+        return jsonResponse({ available: true, message: 'Connected.' })
+      }
+      if (url.endsWith('/api/ai/providers')) {
+        return jsonResponse({
+          default_mode: 'cloud-first',
+          providers: [{ provider: 'gemini', configured: true, model: 'gemini-2.0-flash' }],
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    const cloudOnly = await resolveChatRoute('cloud-only', 'installed-model')
+    const automatic = await resolveChatRoute('automatic', 'installed-model')
+
+    expect(cloudOnly.mode).toBe('cloud-first')
+    expect(automatic.mode).toBe('cloud-first')
+  })
 })

@@ -8,19 +8,21 @@ import {
 } from './api'
 
 export type ProviderMode = 'local-only' | 'cloud-only' | 'automatic'
+export type ApiRoutingMode = ProviderMode | 'cloud-first'
 export type ChatBackend = 'local' | 'cloud'
 
 export type ChatRoute = {
   backend: ChatBackend
   baseUrl: string
   provider: 'ollama' | 'gemini'
-  mode: ProviderMode
+  mode: ApiRoutingMode
   model: string | null
   message: string
 }
 
 type ProviderHealth = { available: boolean; message: string }
 type ProviderList = {
+  default_mode?: string
   providers: { provider: string; model: string; configured: boolean }[]
 }
 
@@ -51,11 +53,12 @@ export async function resolveChatRoute(
       if (!health.available) throw new Error(health.message || 'Gemini is unavailable.')
       const gemini = config.providers.find(provider => provider.provider === 'gemini')
       if (!gemini?.configured) throw new Error('Gemini is not configured on the cloud API.')
+      const legacyCloudServer = config.default_mode === 'cloud-first' || config.default_mode === 'local-first'
       return {
         backend: 'cloud',
         baseUrl: cloudBaseUrl,
         provider: 'gemini',
-        mode: routeMode,
+        mode: legacyCloudServer ? 'cloud-first' : routeMode,
         model: gemini.model || null,
         message,
       }

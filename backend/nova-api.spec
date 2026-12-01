@@ -1,12 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
 
 datas = []
 binaries = []
 hiddenimports = ['multipart']
+spec_root = Path(SPECPATH)
+for migration_file in (spec_root / 'migrations').rglob('*'):
+    if migration_file.is_file() and '__pycache__' not in migration_file.parts and migration_file.suffix != '.pyc':
+        datas.append((
+            str(migration_file),
+            str(migration_file.relative_to(spec_root).parent),
+        ))
+datas.append((str(spec_root / 'alembic.ini'), '.'))
 tmp_ret = collect_all('fastapi')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('sqlalchemy')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pydantic_settings')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -20,7 +27,7 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[],
+    hookspath=[str(spec_root / 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
@@ -32,9 +39,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='nova-api',
     debug=False,
     bootloader_ignore_signals=False,
@@ -48,4 +54,14 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='nova-api',
 )

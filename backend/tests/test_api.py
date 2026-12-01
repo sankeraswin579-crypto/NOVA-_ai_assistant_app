@@ -286,6 +286,7 @@ def test_project_context_never_goes_to_a_remote_model_endpoint(monkeypatch):
         asyncio.run(generate_project_proposal("Change it", [{"path": "main.py", "content": "safe"}]))
 
 def test_project_intelligence_requires_local_tools_and_maps_the_repository(monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", False)
     payload = {
         "project_name": "sample-project",
         "project_files": [

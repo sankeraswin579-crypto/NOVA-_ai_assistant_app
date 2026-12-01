@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 from pathlib import Path
 from datetime import datetime, timezone
@@ -34,6 +35,16 @@ from .rag import DocumentIngestionError, extract_document_text, index_document, 
 from .repo_intel import build_repository_index
 
 logger = logging.getLogger(__name__)
+
+def _load_json_field(value: str | None, default, field_name: str):
+    """Load persisted JSON safely and log malformed legacy values."""
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        logger.warning("Invalid JSON in persisted field '%s'; using a safe default.", field_name)
+        return default
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -75,7 +86,7 @@ def serialize_agent_run(run: AgentRun) -> dict:
         "task": run.task,
         "project_name": run.project_name,
         "status": run.status,
-        "events": json.loads(run.events),
+        "events": _load_json_field(run.events, [], "agent_run.events"),
         "created_at": run.created_at,
         "updated_at": run.updated_at,
     }
@@ -103,9 +114,14 @@ def _get_or_create_conversation(
     return conversation
 
 def serialize_coding_task(task: CodingTask) -> dict:
-    plan_data = json.loads(task.plan) if task.plan else []
-    proposals_data = json.loads(task.proposals) if task.proposals else {}
-    execution_state = json.loads(task.execution_state or "{}")
+    plan_data = _load_json_field(task.plan, [], "coding_task.plan")
+    proposals_data = _load_json_field(task.proposals, {}, "coding_task.proposals")
+    execution_state = _load_json_field(task.execution_state, {}, "coding_task.execution_state")
+
+    if not isinstance(plan_data, list):
+        plan_data = []
+    if not isinstance(execution_state, dict):
+        execution_state = {}
     if isinstance(proposals_data, dict):
         proposals_list = list(proposals_data.values())
     elif isinstance(proposals_data, list):
@@ -135,7 +151,7 @@ def serialize_coding_task(task: CodingTask) -> dict:
             "task_id": cp.task_id,
             "project_name": cp.project_name,
             "proposal_set_id": cp.proposal_set_id,
-            "files_manifest": json.loads(cp.files_manifest) if cp.files_manifest else [],
+            "files_manifest": _load_json_field(cp.files_manifest, [], "coding_checkpoint.files_manifest"),
             "status": cp.status,
             "created_at": cp.created_at,
         }
@@ -331,25 +347,41 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
     async def events():
         response_text = ""
         yield _event({"type": "conversation", "conversation_id": conversation_id})
-        async for item in engine.stream(
-            messages,
-            mode=mode,
-            provider=provider,
-            model=None if files else payload.model,
-        ):
-            if item.get("type") == "reset":
-                response_text = ""
-            if item.get("type") == "token":
-                response_text += item.get("text", "")
-            yield _event(item)
-            if item.get("type") == "done" and response_text:
-                with SessionLocal() as storage:
-                    storage.add(Message(
-                        conversation_id=conversation_id,
-                        role="assistant",
-                        content=response_text.strip(),
-                    ))
-                    storage.commit()
+        try:
+            async for item in engine.stream(
+                messages,
+                mode=mode,
+                provider=provider,
+                model=None if files else payload.model,
+            ):
+                if item.get("type") == "reset":
+                    response_text = ""
+                elif item.get("type") == "token":
+                    response_text += item.get("text", "")
+
+                yield _event(item)
+
+                if item.get("type") == "done" and response_text.strip():
+                    with SessionLocal() as storage:
+                        storage.add(Message(
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=response_text.strip(),
+                        ))
+                        storage.commit()
+        except AIEngineError as error:
+            logger.warning("Chat stream failed: %s", error)
+            yield _event({
+                "type": "error",
+                "details": str(error),
+                "status_code": error.status_code,
+            })
+        except Exception:
+            logger.exception("Unexpected error while streaming chat response.")
+            yield _event({
+                "type": "error",
+                "details": "The chat response stream failed unexpectedly.",
+            })
 
     return StreamingResponse(
         events(),
@@ -370,20 +402,35 @@ async def stream_writer(payload: WriterRequest, db: Session = Depends(get_db)):
     messages = _writer_messages(payload, sources)
 
     async def events():
-        async for item in engine.stream(
-            messages,
-            mode=payload.mode or settings.ai_default_mode,
-            provider=payload.provider,
-            model=payload.model,
-        ):
-            yield _event(item)
-        if sources:
+        try:
+            async for item in engine.stream(
+                messages,
+                mode=payload.mode or settings.ai_default_mode,
+                provider=payload.provider,
+                model=payload.model,
+            ):
+                yield _event(item)
+
+            if sources:
+                yield _event({
+                    "type": "sources",
+                    "sources": [
+                        {"filename": source["filename"], "chunk": source["chunk"]}
+                        for source in sources
+                    ],
+                })
+        except AIEngineError as error:
+            logger.warning("Writer stream failed: %s", error)
             yield _event({
-                "type": "sources",
-                "sources": [
-                    {"filename": source["filename"], "chunk": source["chunk"]}
-                    for source in sources
-                ],
+                "type": "error",
+                "details": str(error),
+                "status_code": error.status_code,
+            })
+        except Exception:
+            logger.exception("Unexpected error while streaming writer response.")
+            yield _event({
+                "type": "error",
+                "details": "The writer response stream failed unexpectedly.",
             })
 
     return StreamingResponse(
@@ -477,8 +524,15 @@ def append_agent_run_event(
     # decision may be appended after the run closes; agent activity cannot be rewritten.
     if run.status != "running" and payload.status != "approval":
         raise HTTPException(409, "This agent run is already finished; only approval decisions can be appended.")
-    events = json.loads(run.events)
-    if len(events) >= 80 or sum(len(event["message"]) for event in events) + len(payload.message) > 250000:
+    events = _load_json_field(run.events, None, "agent_run.events")
+    if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+        raise HTTPException(
+            409,
+            "Stored agent run events are invalid; refusing to overwrite the audit log.",
+        )
+    if len(events) >= 80 or sum(
+        len(str(event.get("message", ""))) for event in events
+    ) + len(payload.message) > 250000:
         raise HTTPException(413, "Agent run log limit reached.")
     events.append({
         **payload.model_dump(),
@@ -639,7 +693,8 @@ async def summarize_workspace_architecture(
         reply, model = await generate_reply(prompt, [])
         return {"summary": reply, "model": model}
     except Exception:
-        # Fallback to high-quality deterministic summary if local LLM is offline or not configured
+        logger.exception("AI architecture summary failed; using deterministic fallback.")
+        # Use a deterministic fallback when the configured AI provider is unavailable.
         fallback_summary = (
             f"# Architecture Summary: {payload.project_name}\n\n"
             f"- **Total Indexed Files:** {payload.total_files}\n"
@@ -659,22 +714,29 @@ def list_notes(db: Session = Depends(get_db)):
 @app.post("/api/notes", response_model=NoteOut)
 def create_note(payload: NoteIn, db: Session = Depends(get_db)):
     note = Note(title=payload.title, content=payload.content)
-    db.add(note); db.commit(); db.refresh(note)
+    db.add(note)
+    db.commit()
+    db.refresh(note)
     return note
 
 @app.put("/api/notes/{note_id}", response_model=NoteOut)
 def update_note(note_id: int, payload: NoteIn, db: Session = Depends(get_db)):
     note = db.query(Note).filter(Note.id == note_id).first()
-    if not note: raise HTTPException(404, "Note not found")
-    note.title = payload.title; note.content = payload.content
-    db.commit(); db.refresh(note)
+    if not note:
+        raise HTTPException(404, "Note not found")
+    note.title = payload.title
+    note.content = payload.content
+    db.commit()
+    db.refresh(note)
     return note
 
 @app.delete("/api/notes/{note_id}")
 def delete_note(note_id: int, db: Session = Depends(get_db)):
     note = db.query(Note).filter(Note.id == note_id).first()
-    if not note: raise HTTPException(404, "Note not found")
-    db.delete(note); db.commit()
+    if not note:
+        raise HTTPException(404, "Note not found")
+    db.delete(note)
+    db.commit()
     return {"deleted": True}
 
 async def _store_document(filename: str, content: str, db: Session) -> dict:
@@ -824,44 +886,49 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
             events_queue.append(event_data)
 
         orchestrator = CodingAgentOrchestrator(db)
+        task_future = None
         try:
-            # Flush any queued events as SSE
-            import asyncio
-
-            async def flush_events():
-                while events_queue:
-                    yield _event(events_queue.pop(0))
-
-            task_coro = orchestrator.run_autonomous_loop(
-                task_id,
-                max_iterations=payload.max_iterations or 12,
-                mode=payload.mode or settings.ai_default_mode,
-                provider=payload.provider,
-                model=payload.model,
-                auto_apply=payload.auto_apply,
-                workspace_summary=payload.workspace_summary or "",
-                on_event=collect,
+            task_future = asyncio.create_task(
+                orchestrator.run_autonomous_loop(
+                    task_id,
+                    max_iterations=payload.max_iterations or 12,
+                    mode=payload.mode or settings.ai_default_mode,
+                    provider=payload.provider,
+                    model=payload.model,
+                    auto_apply=False,
+                    workspace_summary=payload.workspace_summary or "",
+                    on_event=collect,
+                )
             )
 
-            # Run the loop while streaming events as they arrive
-            task_future = asyncio.ensure_future(task_coro)
             while not task_future.done():
                 while events_queue:
                     yield _event(events_queue.pop(0))
                 await asyncio.sleep(0.1)
-            # Drain remaining
+
             while events_queue:
                 yield _event(events_queue.pop(0))
 
-            task = task_future.result()
+            task = await task_future
             yield _event({"type": "task_update", "task": serialize_coding_task(task)})
 
         except ValueError as error:
+            logger.warning("Coding task validation failed: %s", error)
             yield _event({"type": "error", "details": str(error)})
         except AIEngineError as error:
+            logger.warning("Coding task AI operation failed: %s", error)
             yield _event({"type": "error", "details": str(error)})
-        except Exception as error:
-            yield _event({"type": "error", "details": f"Agent error: {error}"})
+        except asyncio.CancelledError:
+            logger.info("Coding task stream cancelled by the client (task_id=%s).", task_id)
+            raise
+        except Exception:
+            logger.exception("Unexpected autonomous coding task failure (task_id=%s).", task_id)
+            yield _event({"type": "error", "details": "The coding task failed unexpectedly."})
+        finally:
+            if task_future is not None and not task_future.done():
+                task_future.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task_future
 
     return StreamingResponse(
         event_stream(),
@@ -881,7 +948,18 @@ def submit_coding_task_tool_result(
     task = db.query(CodingTask).filter(CodingTask.id == task_id).first()
     if not task:
         raise HTTPException(404, "Coding task not found.")
-    state = json.loads(task.execution_state or "{}")
+    state = _load_json_field(task.execution_state, None, "coding_task.execution_state")
+    if not isinstance(state, dict):
+        raise HTTPException(
+            409,
+            "Stored coding task state is invalid; refusing to change its execution record.",
+        )
+    tool_history = state.get("tool_history", [])
+    if not isinstance(tool_history, list):
+        raise HTTPException(
+            409,
+            "Stored coding task tool history is invalid; refusing to overwrite it.",
+        )
     pending = state.get("pending_approval")
     if task.status != "awaiting_approval" or not pending:
         raise HTTPException(409, "This coding task has no command awaiting approval.")
@@ -908,7 +986,8 @@ def submit_coding_task_tool_result(
             else "User rejected command execution."
         ),
     }
-    state.setdefault("tool_history", []).append(result_record)
+    tool_history.append(result_record)
+    state["tool_history"] = tool_history
     state["pending_approval"] = None
     task.execution_state = json.dumps(state)
     task.status = "executing"
@@ -948,7 +1027,7 @@ def rollback_coding_task(task_id: int, payload: CodingTaskRollbackRequest, reque
     require_local_agent_tools(request)
     orchestrator = CodingAgentOrchestrator(db)
     try:
-        result = orchestrator.rollback(task_id, checkpoint_id=payload.checkpoint_id, force=payload.force or False)
+        result = orchestrator.rollback(task_id, checkpoint_id=payload.checkpoint_id, force=payload.force)
     except ValueError as error:
         raise HTTPException(422, str(error))
     return result

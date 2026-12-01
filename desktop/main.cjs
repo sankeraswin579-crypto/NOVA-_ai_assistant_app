@@ -473,7 +473,7 @@ async function startBackend() {
   }
   const executable = isDev
     ? path.join(__dirname, '..', 'backend', '.venv', 'Scripts', 'python.exe')
-    : path.join(process.resourcesPath, 'backend', 'nova-api.exe')
+    : path.join(process.resourcesPath, 'backend', 'nova-api', 'nova-api.exe')
   const args = isDev
     ? ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(apiPort)]
     : []
