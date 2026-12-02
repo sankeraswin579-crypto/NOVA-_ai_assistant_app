@@ -57,7 +57,22 @@ jobs:
         shell: pwsh
         run: ./scripts/build-desktop.ps1
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+
+      - name: Verify executable signatures
+        shell: pwsh
+        run: |
+          $executables = Get-ChildItem desktop/release -Recurse -File -Include *.exe,*.dll
+          if (!$executables) { throw "No packaged executable or DLL files were found." }
+          $invalid = @()
+          foreach ($file in $executables) {
+            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($signature.Status -ne "Valid") {
+              $invalid += "$($file.FullName): $($signature.Status)"
+            }
+          }
+          if ($invalid) { throw ($invalid -join "`n") }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

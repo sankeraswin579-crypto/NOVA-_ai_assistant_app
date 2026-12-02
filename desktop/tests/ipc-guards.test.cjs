@@ -46,3 +46,11 @@ test('the API URL handlers are registered and guarded', () => {
     )
   }
 })
+
+test('backend settings are loaded from the private development or user-data environment file', () => {
+  const source = fs.readFileSync(MAIN_PATH, 'utf8')
+  assert.match(source, /function loadBackendEnvironment\(/)
+  assert.match(source, /path\.join\(__dirname, '\.\.', 'backend', '\.env'\)/)
+  assert.match(source, /path\.join\(app\.getPath\('userData'\), '\.env'\)/)
+  assert.match(source, /loadBackendEnvironment\(\)/)
+})

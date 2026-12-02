@@ -216,7 +216,7 @@ describe('chat provider routing', () => {
       if (url.endsWith('/api/ai/providers')) {
         return jsonResponse({
           default_mode: 'cloud-first',
-          providers: [{ provider: 'gemini', configured: true, model: 'gemini-2.0-flash' }],
+          providers: [{ provider: 'gemini', configured: true, model: 'gemini-3.8-flash' }],
         })
       }
       throw new Error(`Unexpected request: ${url}`)

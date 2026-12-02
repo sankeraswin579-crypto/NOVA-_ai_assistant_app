@@ -47,7 +47,7 @@ export async function resolveChatRoute(
     try {
       const cloudBaseUrl = await getCloudApiBaseUrl()
       const [health, config] = await Promise.all([
-        apiAtBaseUrl<ProviderHealth>(cloudBaseUrl, '/api/ai/providers/gemini/health', {}, 15000),
+        apiAtBaseUrl<ProviderHealth>(cloudBaseUrl, '/api/ai/providers/gemini/health', {}, 30000),
         apiAtBaseUrl<ProviderList>(cloudBaseUrl, '/api/ai/providers'),
       ])
       if (!health.available) throw new Error(health.message || 'Gemini is unavailable.')

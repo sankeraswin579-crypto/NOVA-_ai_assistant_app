@@ -68,6 +68,7 @@ class ExecutionLoop:
         self.on_stage_proposal = on_stage_proposal
         self.should_cancel = should_cancel
         self._parse_failures = 0
+        self._invalid_action_failures = 0
 
     def _emit(self, event_type: str, data: dict[str, Any]):
         if self.event_callback:
@@ -129,7 +130,7 @@ class ExecutionLoop:
                     break
 
         prompt = self._build_turn_prompt()
-        system = CODER_SYSTEM_PROMPT.format(tools=json.dumps(TOOL_DEFINITIONS, indent=2))
+        system = CODER_SYSTEM_PROMPT.format(tools=json.dumps(TOOL_DEFINITIONS, separators=(",", ":")))
 
         try:
             generation = asyncio.create_task(engine.generate([
@@ -139,6 +140,8 @@ class ExecutionLoop:
                 mode=self.mode,
                 provider=self.provider,
                 model=self.model,
+                on_status=lambda message: self._emit("status", {"message": message}),
+                response_format="json",
             ))
             while not generation.done():
                 if self.should_cancel and self.should_cancel():
@@ -180,14 +183,19 @@ class ExecutionLoop:
                     "parameters": {},
                     "status": "error",
                     "output": None,
-                    "error": f"{parse_err}. Respond with ONLY a valid JSON object matching the schema.",
+                    "error": "The previous response was empty, malformed, or incomplete JSON. Return one complete JSON object matching the schema. Do not include markdown fences.",
                 })
                 return True
             self.context.status = "failed"
-            self.context.error_message = f"Model response parse error: {parse_err}"
+            self.context.error_message = f"Local model could not produce a complete tool request after 3 attempts: {parse_err}"
             self._emit("error", {"message": self.context.error_message})
             return False
         except Exception as err:
+            logger.exception(
+                "Autonomous coding generation failed (task_id=%s, iteration=%s)",
+                self.context.task_id,
+                self.context.iteration,
+            )
             self.context.status = "failed"
             self.context.error_message = f"Model generation error: {err}"
             self._emit("error", {"message": str(err)})
@@ -196,9 +204,35 @@ class ExecutionLoop:
         thought = parsed.get("thought", "")
         self._emit("thought", {"thought": thought})
 
-        is_complete = bool(parsed.get("is_complete", False))
+        is_complete = parsed.get("is_complete")
         action = parsed.get("action")
         completed_step_id = parsed.get("completed_step_id")
+
+        if not isinstance(is_complete, bool) or not isinstance(thought, str) or (action is None and not is_complete):
+            self._invalid_action_failures += 1
+            message = "Model returned incomplete coder JSON (missing thought, is_complete, or next action)."
+            if self._invalid_action_failures < 3:
+                self.context.tool_history.append({
+                    "iteration": self.context.iteration,
+                    "tool": "_validator",
+                    "parameters": {},
+                    "status": "error",
+                    "output": None,
+                    "error": message + " Return a complete response with one tool action, or set is_complete=true only when all plan steps are verified.",
+                })
+                self._emit("error", {"message": message + " Retrying with a schema reminder."})
+                return True
+            self.context.status = "failed"
+            self.context.error_message = message
+            self._emit("error", {"message": message})
+            return False
+
+        if action is not None and is_complete:
+            self.context.status = "failed"
+            self.context.error_message = "Model returned both a tool action and is_complete=true; refusing to treat the incomplete task as successful."
+            self._emit("error", {"message": self.context.error_message})
+            return False
+        self._invalid_action_failures = 0
 
         if is_complete or not action:
             for step in self.context.plan:
@@ -219,7 +253,8 @@ class ExecutionLoop:
         try:
             validated_call = ToolCall.model_validate(action)
         except ValidationError as error:
-            message = f"Model requested an invalid tool call: {error.errors()[0]['msg']}"
+            message = f"Model returned an invalid tool call: {error.errors()[0]['msg']}"
+            self._invalid_action_failures += 1
             self.context.tool_history.append({
                 "iteration": self.context.iteration,
                 "tool": "_validation",
@@ -228,7 +263,12 @@ class ExecutionLoop:
                 "output": None,
                 "error": message,
             })
-            self._emit("error", {"message": message})
+            if self._invalid_action_failures >= 3:
+                self.context.status = "failed"
+                self.context.error_message = message
+                self._emit("error", {"message": message})
+                return False
+            self._emit("error", {"message": message + " Retrying with a schema reminder."})
             return True
 
         tool_name = validated_call.tool
@@ -305,18 +345,19 @@ class ExecutionLoop:
         ]
 
         history_summary = []
-        recent = self.context.tool_history[-8:]
+        # Keep the local 3B model's default context budget usable. The complete
+        # execution state remains in SQLite; only a compact recent window is sent.
+        recent = self.context.tool_history[-4:]
         for idx, h in enumerate(recent):
-            # Give the most recent 2 observations larger context so the agent sees file contents and test errors
-            char_budget = 3000 if idx >= len(recent) - 2 else 1000
+            char_budget = 1800 if idx == len(recent) - 1 else 700
             out_preview = self._format_output_preview(h.get("output"), limit=char_budget) or ""
-            err_preview = (h.get("error") or "")[:1200]
+            err_preview = (h.get("error") or "")[:500]
             history_summary.append(
                 f"[iter {h.get('iteration')} · {h.get('tool')}] status={h.get('status')} "
                 f"{f'error={err_preview}' if err_preview else f'output={out_preview}'}"
             )
 
-        workspace_block = f"WORKSPACE CONTEXT:\n{self.workspace_summary[:6000]}\n\n" if self.workspace_summary else ""
+        workspace_block = f"WORKSPACE CONTEXT:\n{self.workspace_summary[:2200]}\n\n" if self.workspace_summary else ""
         mode_note = (
             "EXECUTION MODE: Autonomous Edit & Verify (non-destructive edits are checkpointed and written so run_command tests real files; delete_file stays staged for approval).\n\n"
             if self.auto_apply
@@ -327,12 +368,15 @@ class ExecutionLoop:
             f"TASK GOAL:\n{self.context.goal}\n\n"
             f"{workspace_block}"
             f"{mode_note}"
-            f"CURRENT PLAN:\n{json.dumps(self.context.plan, indent=2)}\n\n"
+            f"CURRENT PLAN (only act on the first in-progress step; one tool call per turn):\n"
+            f"{json.dumps(self.context.plan, separators=(',', ':'))[:2200]}\n\n"
             f"CURRENT ACCUMULATED CHANGES ({len(self.context.proposals)} files):\n"
-            f"{chr(10).join(proposals_summary) if proposals_summary else 'No changes staged yet.'}\n\n"
+            f"{chr(10).join(proposals_summary[:20]) if proposals_summary else 'No changes staged yet.'}\n\n"
             f"RECENT TOOL OBSERVATIONS:\n"
             f"{chr(10).join(history_summary) if history_summary else 'No tools executed yet.'}\n\n"
-            f"Iteration {self.context.iteration}/{self.context.max_iterations}. Decide the next action."
+            f"Iteration {self.context.iteration}/{self.context.max_iterations}. Make exactly one tool call for the active step, then wait for its observation. "
+            "Do not generate multiple files in one action. Prefer patch_file for a targeted change and keep generated file content limited to one file. "
+            "For test/build commands, request run_command and wait for explicit desktop approval. Decide the next action."
         )
 
     def _parse_model_response(self, text: str) -> dict[str, Any]:
@@ -347,6 +391,17 @@ class ExecutionLoop:
             cleaned = cleaned[start_idx : end_idx + 1]
 
         try:
-            return json.loads(cleaned)
+            parsed = json.loads(cleaned)
         except json.JSONDecodeError as e:
-            raise ValueError(f"Failed to parse model tool request as JSON: {e}\nRaw output: {text[:200]}")
+            if not text.strip():
+                raise ValueError("the model returned an empty response") from e
+            raise ValueError(f"invalid JSON ({e.msg} at character {e.pos})") from e
+
+        if not isinstance(parsed, dict):
+            raise ValueError("the model response must be a JSON object")
+        required = {"thought", "action", "is_complete"}
+        if not required.issubset(parsed):
+            raise ValueError("the model response is missing required coder fields")
+        if parsed.get("action") is None and parsed.get("is_complete") is not True:
+            raise ValueError("the model response omitted its action without marking the task complete")
+        return parsed

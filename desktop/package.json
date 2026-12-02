@@ -23,7 +23,13 @@
       { "from": "../frontend/dist", "to": "frontend" },
       { "from": "../backend/dist/nova-api", "to": "backend/nova-api" }
     ],
-    "win": { "target": ["nsis"], "artifactName": "Nova-AI-Desktop-Setup-${version}.${ext}" },
+    "win": {
+      "target": ["nsis"],
+      "artifactName": "Nova-AI-Desktop-Setup-${version}.${ext}",
+      "signAndEditExecutable": true,
+      "verifyUpdateCodeSignature": true
+    },
+    "forceCodeSigning": true,
     "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
   }
 }

@@ -71,11 +71,24 @@ export async function persistApiBaseUrl(url: string): Promise<string> {
 }
 export async function testApiBaseUrl(url: string): Promise<string> {
   const candidate = await setApiBaseUrl(url)
-  const response = await fetch(`${candidate}/api/health`, { signal: AbortSignal.timeout(8000) })
-  if (!response.ok) throw new Error(`API health check failed (${response.status}). Check the server URL.`)
-  const health = await response.json()
-  if (health?.status !== 'ok') throw new Error('This server did not identify itself as a Nova API.')
-  return candidate
+  try {
+    const response = await fetch(`${candidate}/api/health`, { signal: AbortSignal.timeout(20000) })
+    if (!response.ok) throw new Error(`Nova API health check failed (HTTP ${response.status}).`)
+    const health = await response.json()
+    if (health?.status !== 'ok') throw new Error('The server responded, but did not identify itself as a Nova API.')
+    return candidate
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new Error(`Nova API at ${candidate} did not respond within 20 seconds. Check that the service is running and the URL is correct.`)
+    }
+    if (error instanceof TypeError) {
+      const browserHint = typeof window !== 'undefined' && !isNovaDesktopApp() && !isLoopbackHostname(window.location.hostname)
+        ? ' The browser may also be blocking the request because the API CORS origins do not include this site.'
+        : ''
+      throw new Error(`Could not reach Nova API at ${candidate}. Check the URL, server status, and network connection.${browserHint}`)
+    }
+    throw error
+  }
 }
 export function isLocalApiBaseUrl(url: string): boolean {
   try {
@@ -93,7 +106,18 @@ export async function apiAtBaseUrl<T = any>(base: string, path: string, options:
   const headers = new Headers(options.headers || {})
   if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json')
   const signal = options.signal ?? AbortSignal.timeout(timeoutMs)
-  const response = await fetch(`${base}${path}`, { ...options, headers, signal })
+  let response: Response
+  try {
+    response = await fetch(`${base}${path}`, { ...options, headers, signal })
+  } catch (error) {
+    if (signal.aborted || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'))) {
+      throw new Error(`Request to ${base}${path} timed out after ${Math.round(timeoutMs / 1000)} seconds.`)
+    }
+    if (error instanceof TypeError) {
+      throw new Error(`Could not reach ${base}${path}. Check the API URL, server status, CORS settings, and network connection.`)
+    }
+    throw error
+  }
   if (!response.ok) {
     throw new ApiError(responseErrorMessage(await response.text(), response.status), response.status)
   }

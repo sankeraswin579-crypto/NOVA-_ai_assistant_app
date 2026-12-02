@@ -90,6 +90,12 @@ npm run dev
 ```
 The desktop shell loads the local Vite UI. Keep the backend and Vite dev server running during development.
 
+To start the backend, web UI, and desktop shell together after installing dependencies, run this from the project root:
+```powershell
+.\scripts\run-dev.ps1
+```
+It opens a separate PowerShell window for each service. Configure `backend/.env` as described below. For desktop local chat, Ollama must be running on `127.0.0.1:11434`; Gemini is accessed through the cloud Nova API configured in Settings (or `VITE_API_BASE_URL` for a web build).
+
 ## 2. Local AI and privacy modes
 The desktop chat offers **Local Only**, **Cloud Only**, and **Automatic**. Local Only sends chat requests to the loopback Nova API and Ollama; Cloud Only sends them to the configured cloud Nova API using Gemini; Automatic prefers an installed local Ollama model and falls back to Gemini when local discovery is unavailable. The selected mode is saved on the desktop.
 
@@ -117,15 +123,15 @@ After upgrading Nova Desktop, close any older desktop/backend process that is st
 To enable cloud providers, configure the API host's `backend/.env` with one or more credentials and model names, then restart FastAPI:
 ```env
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.0-flash
+GEMINI_MODEL=gemini-3.8-flash
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4o-mini
 GROQ_API_KEY=
 GROQ_MODEL=llama-3.3-70b-versatile
 ```
-Configure Gemini credentials only on the cloud API host. In Nova's provider selector, **Cloud Only** uses Gemini through that API; the desktop does not send keys to the frontend. **Automatic** may send chat prompts to Gemini when local Ollama is unavailable. Local project context is never sent to Gemini; start a new local conversation before attaching it if the active conversation belongs to the cloud backend. Use Settings to inspect local/Gemini status and test the active provider.
+Configure Gemini credentials only on the cloud API host. For a single-computer development setup, the local FastAPI API can also be configured with `GEMINI_API_KEY` in `backend/.env`; keep that file private and never add the key to frontend code. In packaged desktop builds, put backend provider settings in `%APPDATA%\Nova AI Desktop\.env` (the folder returned by Electron `app.getPath('userData')`). The installer does not include provider credentials. **Cloud Only** uses Gemini through the configured API; the desktop does not send keys to the frontend. **Automatic** prefers local Ollama in desktop and falls back to Gemini when local Ollama is unavailable. Hosted web Automatic mode uses Gemini, because browsers cannot safely access a user's local Ollama service by default. Local project context is never sent to Gemini; start a new local conversation before attaching it if the active conversation belongs to the cloud backend. Use Settings to inspect local/Gemini status and test the active provider.
 
-The backend's `NOVA_AI_DEFAULT_MODE` accepts `local-only`, `cloud-only`, or `automatic`; the legacy `local-first` and `cloud-first` values remain supported for existing API clients. Chat and Writer requests also accept the explicit modes. Cloud Only uses Gemini exclusively, Local Only uses Ollama exclusively, and Automatic prefers Ollama before Gemini. The desktop provider choice takes precedence for chat and Writer requests. Project files, project agents, code proposals, and test explanations remain restricted to a loopback API and local Ollama in every mode; coding-agent approval safeguards are unchanged.
+The backend's `NOVA_AI_DEFAULT_MODE` accepts `local-only`, `cloud-only`, or `automatic`; the legacy `local-first` and `cloud-first` values remain supported for existing API clients. Chat and Writer requests also accept the explicit modes. Cloud Only uses Gemini exclusively, Local Only uses Ollama exclusively, and Automatic prefers Ollama before Gemini. The desktop provider choice takes precedence for chat and Writer requests. Project files, project agents, code proposals, and test explanations remain restricted to a loopback API and local Ollama in every mode; coding-agent approval safeguards are unchanged. Gemini status validates both API key access and the configured model. If its test times out, check outbound HTTPS/DNS from the backend host and that the host is not blocked from `generativelanguage.googleapis.com`; the credential itself is never returned by status endpoints.
 
 ## 4. Build the web app
 Build frontend:
@@ -141,12 +147,14 @@ Important: SQLite on many ephemeral hosting services is not durable. Use a persi
 ## 5. Build a Windows desktop installer
 The desktop package can be built using Electron Builder. The production desktop app expects a bundled backend sidecar executable.
 
+Windows release builds require a trusted code-signing certificate. Configure the CI secrets `WINDOWS_CERTIFICATE_BASE64` (base64 encoded PFX) and `WINDOWS_CERTIFICATE_PASSWORD`; electron-builder consumes these as `CSC_LINK` and `CSC_KEY_PASSWORD`. `scripts/build-desktop.ps1` fails closed unless the resulting installer has a valid Authenticode signature. Release CI also verifies every packaged `.exe` and `.dll`. Unsigned development builds are not suitable for distribution and can be blocked by Windows Application Control or Smart App Control.
+
 ### Build backend sidecar
 From project root:
 ```powershell
 .\scripts\build-backend.ps1
 ```
-This creates `backend/dist/nova-api.exe` with PyInstaller.
+This creates `backend/dist/nova-api/nova-api.exe` with PyInstaller.
 
 ### Build desktop installer
 ```powershell
@@ -189,7 +197,7 @@ The API can run as a Docker container on a host that supports persistent volumes
 
 Do not replace an existing PostgreSQL `NOVA_DATABASE_URL` with SQLite. If migrating an existing SQLite deployment to a disk, back up and copy its existing database file to the mounted disk before changing the URL; attaching a new disk does not copy data from the container filesystem. The API's `/api/health` endpoint confirms the app is running, not that its database storage survives a redeploy.
 
-Set `NOVA_CORS_ORIGINS` to the required frontend origins (or `*` where appropriate) and optionally configure model providers. `backend/Dockerfile` includes the container setup. For a local Windows server, run `scripts/run-online-api.ps1`; use a trusted HTTPS reverse proxy before allowing internet access. These steps prepare the service, but do not provision a cloud account or publish it.
+Set `NOVA_CORS_ORIGINS` to a comma-separated list of exact frontend origins; include `null` only when Electron's file-based desktop needs to call that cloud API. The online API launcher preserves this configured value. Avoid `*` on an internet-facing API. Optionally configure model providers. `backend/Dockerfile` includes the container setup. For a local Windows server, run `scripts/run-online-api.ps1`; use a trusted HTTPS reverse proxy before allowing internet access. These steps prepare the service, but do not provision a cloud account or publish it.
 
 ## 6. Tests
 ```powershell

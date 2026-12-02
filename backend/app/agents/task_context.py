@@ -63,7 +63,9 @@ class TaskContext:
         self.tool_history.append(record)
 
         # If tool generated or updated a file proposal, store it
-        if getattr(result, "status", "") == "success" and tool_name in ("create_file", "edit_file"):
+        if getattr(result, "status", "") == "success" and tool_name in (
+            "create_file", "edit_file", "patch_file", "delete_file",
+        ):
             proposal = result.output
             if isinstance(proposal, dict) and "path" in proposal:
                 self.proposals[proposal["path"]] = proposal

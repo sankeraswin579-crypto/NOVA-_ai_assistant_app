@@ -142,7 +142,7 @@ class ToolRegistry:
             raise FileNotFoundError(f"File '{norm}' does not exist in workspace.")
 
         staged = self.proposals_overlay.get(norm)
-        if staged:
+        if staged and not staged.get("_applied_in_loop"):
             if staged.get("action") == "delete":
                 return disk_content, "", exists_on_disk
             return staged.get("original_content", disk_content), staged.get("proposed_content", disk_content), exists_on_disk
@@ -153,7 +153,7 @@ class ToolRegistry:
         validated = ReadFileInput.model_validate(params)
         norm = self._normalize_rel(validated.path)
         staged = self.proposals_overlay.get(norm)
-        if staged is not None:
+        if staged is not None and not staged.get("_applied_in_loop"):
             # Validate boundary even when reading from overlay
             resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
             if staged.get("action") == "delete":

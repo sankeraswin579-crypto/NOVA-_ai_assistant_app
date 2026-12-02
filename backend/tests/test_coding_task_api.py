@@ -83,3 +83,34 @@ def test_command_result_requires_current_approval_and_persists_execution_state(t
     assert state["pending_approval"] is None
     assert state["tool_history"][-1]["status"] == "success"
     assert state["tool_history"][-1]["output"]["output"] == "2 tests passed"
+
+
+def test_coding_task_sse_preserves_progress_and_provider_error(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    created = client.post("/api/coding-tasks", json={
+        "task": "Inspect the temporary project.",
+        "project_name": "sse-project",
+        "workspace_path": str(tmp_path),
+        "cloud_context_consent": False,
+    })
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+
+    async def emit_provider_error(self, task_id, **kwargs):
+        kwargs["on_event"]({"type": "provider", "provider": "ollama", "model": "llama3.2:3b", "message": "Using local Ollama."})
+        kwargs["on_event"]({"type": "error", "message": "Ollama stream ended before its completion marker; the response may be truncated."})
+        task = self.db.query(CodingTask).filter(CodingTask.id == task_id).one()
+        task.status = "failed"
+        task.error_message = "Ollama stream ended before its completion marker; the response may be truncated."
+        self.db.commit()
+        self.db.refresh(task)
+        return task
+
+    monkeypatch.setattr("app.main.CodingAgentOrchestrator.run_autonomous_loop", emit_provider_error)
+    response = client.post(f"/api/coding-tasks/{task_id}/run", json={"mode": "local-only"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert '"type": "provider"' in response.text
+    assert '"type": "error"' in response.text
+    assert "response may be truncated" in response.text
+    assert '"type": "task_update"' in response.text

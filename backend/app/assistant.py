@@ -185,6 +185,7 @@ async def generate_reply(
     mode: RoutingMode = "local-only",
     provider: ProviderName | None = None,
     model: str | None = None,
+    allow_local_fallback: bool = False,
 ) -> tuple[str, str]:
     project_context = bool(project_files)
     if project_context and (
@@ -213,5 +214,6 @@ async def generate_reply(
         mode="local-only" if project_context else mode,
         provider="ollama" if project_context else provider,
         model=None if project_context else model,
+        allow_local_fallback=allow_local_fallback and not project_context,
     )
     return result.text, f"{result.provider}:{result.model}"

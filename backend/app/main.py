@@ -1,10 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import logging
+import re
 from pathlib import Path
 from datetime import datetime, timezone
 import ipaddress
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, Path as ApiPath, Query
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -221,7 +223,17 @@ async def check_ai_provider(provider: ProviderName, model: str | None = Query(de
     return await engine.check_provider(provider, model)
 
 def _event(data: dict) -> str:
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+    # Streaming responses bypass FastAPI's normal response encoder. Coding task
+    # updates contain datetimes, so encode them explicitly before JSON serialization.
+    return f"data: {json.dumps(jsonable_encoder(data), ensure_ascii=False)}\n\n"
+
+
+def _safe_stream_error(error: Exception) -> str:
+    """Expose actionable local agent diagnostics without leaking credential values."""
+    message = " ".join(str(error).split())
+    message = re.sub(r"(?i)([?&]key=)[^&\s]+", r"\1[redacted]", message)
+    message = re.sub(r"(?i)(api[_ -]?key\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", message)
+    return message[:500] or "The coding task failed unexpectedly. Check the local Nova API logs."
 
 def _system_prompt(project_name: str | None, project_files: list[dict]) -> str:
     from .assistant import SYSTEM_PROMPT
@@ -309,6 +321,7 @@ async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get
             mode=payload.mode or settings.ai_default_mode,
             provider=payload.provider,
             model=payload.model,
+            allow_local_fallback=is_local_project_request(request),
         )
     except AIEngineError as error:
         raise HTTPException(error.status_code, str(error)) from error
@@ -353,6 +366,7 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
                 mode=mode,
                 provider=provider,
                 model=None if files else payload.model,
+                allow_local_fallback=is_local_project_request(request),
             ):
                 if item.get("type") == "reset":
                     response_text = ""
@@ -921,9 +935,9 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
         except asyncio.CancelledError:
             logger.info("Coding task stream cancelled by the client (task_id=%s).", task_id)
             raise
-        except Exception:
+        except Exception as error:
             logger.exception("Unexpected autonomous coding task failure (task_id=%s).", task_id)
-            yield _event({"type": "error", "details": "The coding task failed unexpectedly."})
+            yield _event({"type": "error", "details": _safe_stream_error(error)})
         finally:
             if task_future is not None and not task_future.done():
                 task_future.cancel()

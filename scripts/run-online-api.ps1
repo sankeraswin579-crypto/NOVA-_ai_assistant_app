@@ -15,5 +15,7 @@ if (!(Test-Path $venvPython)) {
 New-Item -ItemType Directory -Force -Path $DataDirectory | Out-Null
 $databasePath = (Join-Path $DataDirectory "nova.db").Replace("\", "/")
 $env:NOVA_DATABASE_URL = "sqlite:///$databasePath"
-$env:NOVA_CORS_ORIGINS = "null,http://localhost:5173,http://127.0.0.1:5173"
+if ([string]::IsNullOrWhiteSpace($env:NOVA_CORS_ORIGINS)) {
+  $env:NOVA_CORS_ORIGINS = "null,http://localhost:5173,http://127.0.0.1:5173"
+}
 & $venvPython -m uvicorn app.main:app --host 0.0.0.0 --port $Port

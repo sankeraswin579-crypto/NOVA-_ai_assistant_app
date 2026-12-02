@@ -39,13 +39,21 @@ if (!(Test-Path $backendExe)) {
 
 npm run dist
 if ($LASTEXITCODE -ne 0) {
-    throw "Electron installer build failed."
+    throw "Electron installer build failed. Set CSC_LINK (or WIN_CSC_LINK) and CSC_KEY_PASSWORD to a valid production code-signing certificate before packaging."
 }
 
 $installers = Get-ChildItem ".\release\Nova-AI-Desktop-Setup-*.exe" -ErrorAction SilentlyContinue
 
 if (!$installers) {
     throw "Windows installer was not created."
+}
+
+foreach ($installer in $installers) {
+    $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
+    if ($signature.Status -ne "Valid") {
+        throw "Installer signature verification failed for '$($installer.Name)' (status: $($signature.Status))."
+    }
+    Write-Host "Verified Authenticode signature: $($signature.SignerCertificate.Subject)"
 }
 
 Write-Host "Desktop installer created successfully:"

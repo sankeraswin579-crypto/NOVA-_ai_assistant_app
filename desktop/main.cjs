@@ -35,6 +35,23 @@ function loadApiUrl() {
   } catch {}
 }
 
+function loadBackendEnvironment() {
+  const envPath = isDev
+    ? path.join(__dirname, '..', 'backend', '.env')
+    : path.join(app.getPath('userData'), '.env')
+  try {
+    const contents = fs.readFileSync(envPath, 'utf8')
+    for (const line of contents.split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/)
+      if (!match || match[1] in process.env || match[1].startsWith('NOVA_DATABASE_URL')) continue
+      const value = match[2].replace(/^(['"])(.*)\1$/, '$2').trim()
+      process.env[match[1]] = value
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn(`Could not read Nova backend settings at ${envPath}:`, error.message)
+  }
+}
+
 ipcMain.handle('nova:get-api-url', event => {
   assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
   return apiUrl
@@ -541,6 +558,7 @@ function createWindow() {
 }
 app.whenReady().then(async () => {
   loadApiUrl()
+  loadBackendEnvironment()
   await startBackend()
   createWindow()
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })

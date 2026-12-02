@@ -52,6 +52,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const [busy, setBusy] = useState(false)
   const [online, setOnline] = useState(false)
+  const [connectionResult, setConnectionResult] = useState('')
   const [toast, setToast] = useState('')
   const [docName, setDocName] = useState('')
   const [docContent, setDocContent] = useState('')
@@ -103,7 +104,7 @@ export default function App() {
     const [localResult, healthResult] = await Promise.allSettled([
       desktopApp ? discoverOllamaModels(LOCAL_API_BASE_URL) : Promise.resolve(null),
       getCloudApiBaseUrl().then(cloudBase =>
-        apiAtBaseUrl<{ available: boolean; message: string }>(cloudBase, '/api/ai/providers/gemini/health', {}, 15000),
+        apiAtBaseUrl<{ available: boolean; message: string }>(cloudBase, '/api/ai/providers/gemini/health', {}, 30000),
       ),
     ])
     if (!desktopApp) {
@@ -132,6 +133,23 @@ export default function App() {
       setGeminiStatus(healthResult.reason instanceof Error ? healthResult.reason.message : 'Gemini is unavailable.')
     }
   }
+
+  useEffect(() => {
+    let active = true
+    void getApiBaseUrl().then(url => testApiBaseUrl(url)).then(() => {
+      if (active) {
+        setOnline(true)
+        setConnectionResult('Nova API is reachable.')
+      }
+    }).catch(error => {
+      if (active) {
+        setOnline(false)
+        setConnectionResult(error instanceof Error ? error.message : 'Could not reach the Nova API.')
+      }
+    })
+    void refreshProviderStatus()
+    return () => { active = false }
+  }, [])
 
   const refresh = async (keepConversationBackend = true, preferredRoute?: ChatRoute) => {
     const generation = providerGeneration.current
@@ -264,8 +282,10 @@ export default function App() {
         if (generation !== providerGeneration.current) return
         if (event.type === 'conversation' && event.conversation_id !== undefined) setConversationId(event.conversation_id)
         if (event.type === 'meta') setActiveAI(`${event.provider}:${event.model}`)
+        if (event.type === 'status' && event.details) setAiConnection(event.details)
         if (event.type === 'token') {
           setAiOnline(true)
+          setAiConnection('')
           setMessages(prev => {
             const next = [...prev]
             const last = next[next.length - 1]
@@ -395,8 +415,14 @@ export default function App() {
       const candidate = await testApiBaseUrl(apiUrl)
       setApiUrl(candidate)
       setOnline(true)
+      setConnectionResult(`Connected to Nova API at ${candidate}.`)
       notify('Nova API connection successful')
-    } catch (e) { setOnline(false); notify(e instanceof Error ? e.message : 'Could not reach this API URL') }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Could not reach this API URL'
+      setOnline(false)
+      setConnectionResult(message)
+      notify(message)
+    }
     finally { setCheckingConnection(false) }
   }
 
@@ -411,6 +437,7 @@ export default function App() {
       const apiChanged = previousUrl !== savedUrl
       setApiUrl(savedUrl)
       setOnline(true)
+      setConnectionResult(`Connected to Nova API at ${savedUrl}.`)
       if (apiChanged) {
         providerGeneration.current += 1
         setConversationId(null)
@@ -420,7 +447,11 @@ export default function App() {
       }
       await refresh(!apiChanged)
       notify(apiChanged ? 'API URL saved. Start a new chat on this server.' : 'API URL saved')
-    } catch (e) { notify(e instanceof Error ? e.message : 'Could not save API URL') }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Could not save API URL'
+      setConnectionResult(message)
+      notify(message)
+    }
     finally { setCheckingConnection(false) }
   }
 
@@ -437,8 +468,11 @@ export default function App() {
       notify(`${target.provider} connection successful`)
     } catch (e) {
       setAiOnline(false)
-      setAiConnection(e instanceof Error ? e.message : 'AI connection failed')
-      notify(e instanceof Error ? e.message : 'AI connection failed')
+      const message = e instanceof Error ? e.message : 'AI connection failed'
+      setAiConnection(message)
+      if (providerMode === 'local-only') setOllamaStatus(message)
+      else setGeminiStatus(message)
+      notify(message)
     } finally { setCheckingAI(false) }
   }
 
@@ -586,6 +620,7 @@ export default function App() {
           <div className="prompt-grid">{starterPrompts.map(p=><button key={p.title} className="prompt-card" onClick={()=>void sendMessage(p.text)}><div className="prompt-icon">{p.icon}</div><strong>{p.title}</strong><span>{p.text}</span><ArrowUp size={15} className="prompt-arrow"/></button>)}</div>
         </div> : <div className="message-feed">
           <div className="feed-heading"><div><div className="eyebrow"><span/> NOVA SESSION</div><h2>Your thinking space</h2></div><button className="subtle-button" onClick={newChat}><Plus size={15}/> New chat</button></div>
+          {busy && aiConnection && <div className="provider-status-message" role="status">{aiConnection}</div>}
           {messages.map((m,i)=><div className={`message-row ${m.role}`} key={i}><div className="message-avatar">{m.role==='assistant'?<Sparkles size={16}/>:<span>Y</span>}</div><div className="message-body"><div className="message-author">{m.role==='assistant'?'Nova':'You'}</div><div className="message-content">{m.role==='assistant' ? <MarkdownMessage text={m.content}/> : m.content}</div>{m.role==='assistant'&&<div className="message-actions"><button className="subtle-button" onClick={()=>void copyReply(m.content)}><Copy size={13}/> Copy</button><button className="subtle-button" onClick={()=>void saveReplyAsNote(m.content)}><Save size={13}/> Save to Notes</button></div>}</div></div>)}
           {busy && <div className="message-row assistant"><div className="message-avatar"><Sparkles size={16}/></div><div className="typing"><i/><i/><i/> Streaming response from {activeAI || 'selected provider'}</div></div>}
           <div className="feed-bottom"/>
@@ -649,6 +684,7 @@ export default function App() {
             <strong>Nova API server URL</strong>
             <p>Enter your deployed Nova API address. This desktop saves it for future launches.</p>
             <input aria-label="Nova API server URL" type="url" value={apiUrl} onChange={event=>setApiUrl(event.target.value)} onKeyDown={event=>{if(event.key==='Enter')void checkConnection()}} placeholder="https://your-nova-api.example.com" />
+            {connectionResult&&<p className={online?'connection-result good':'connection-result error'} role="status">{connectionResult}</p>}
           </div>
           <span className={`mini-status ${online?'good':''}`}>{online?'Connected':'Offline'}</span>
         </div>

@@ -12,6 +12,7 @@ class FakeAdapter:
         self.error = error
         self.usage = usage
         self.calls = []
+        self.check_calls = []
 
     async def stream(self, config, model, messages, usage=None):
         self.calls.append((config.name, model, messages))
@@ -23,6 +24,7 @@ class FakeAdapter:
             usage.update(self.usage)
 
     async def check(self, config):
+        self.check_calls.append(config.name)
         return {"provider": config.name, "available": True, "message": "Connected."}
 
 
@@ -46,6 +48,20 @@ def test_local_only_never_attempts_cloud_provider(monkeypatch):
     assert result.text == "local answer"
     assert len(ollama.calls) == 1
     assert openai.calls == []
+
+
+def test_generate_forwards_ollama_retry_status_to_caller(monkeypatch):
+    from app.ai_engine import ProviderNotice
+
+    local = FakeAdapter([ProviderNotice("Local Ollama temporarily failed before responding. Retrying..."), "answer"])
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, "llama3.2:3b"))
+    monkeypatch.setitem(_ADAPTERS, "ollama", local)
+    status_messages = []
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "hi"}], mode="local-only", on_status=status_messages.append,
+    ))
+    assert result.text == "answer"
+    assert status_messages == ["Local Ollama temporarily failed before responding. Retrying..."]
 
 
 def test_local_only_rejects_manually_selected_cloud_provider():
@@ -107,6 +123,258 @@ def test_gemini_adapter_streams_mocked_generation_and_usage(monkeypatch):
     assert usage == {"prompt_tokens": 4, "completion_tokens": 2}
 
 
+def test_gemini_simple_hi_uses_documented_default_generation_parameters(monkeypatch):
+    lines = ['data: {"candidates":[{"content":{"parts":[{"text":"Hello!"}]}}]}']
+    captured = {}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, method, endpoint, **kwargs):
+            captured.update(method=method, endpoint=endpoint, **kwargs)
+            return _FakeSSEResponse(lines)
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    config = ProviderConfig("gemini", "gemini-3.8-flash", "https://generativelanguage.test/v1beta", "test-key")
+    chunks = asyncio.run(_collect(_ADAPTERS["gemini"].stream(
+        config, config.model, [{"role": "user", "content": "hi"}],
+    )))
+
+    assert "".join(chunks) == "Hello!"
+    assert captured["endpoint"].endswith("/models/gemini-3.8-flash:streamGenerateContent?alt=sse")
+    assert captured["json"] == {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+    assert captured["headers"]["x-goog-api-key"] == "test-key"
+
+
+@pytest.mark.parametrize(("status", "payload", "expected"), [
+    (404, {"error": {"status": "NOT_FOUND", "message": "models/bad-model not found"}}, "models/bad-model not found"),
+    (401, {"error": {"status": "UNAUTHENTICATED", "message": "Invalid API key secret-value"}}, "Invalid API key [redacted]"),
+    (403, {"error": {"status": "PERMISSION_DENIED", "message": "quota exceeded for project"}}, "quota exceeded"),
+    (429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "rate limit exceeded"}}, "rate limit exceeded"),
+    (400, {"error": {"status": "INVALID_ARGUMENT", "message": "Invalid JSON request: malformed contents"}}, "malformed contents"),
+    (503, {"error": {"status": "UNAVAILABLE", "message": "model is experiencing high demand"}}, "temporarily unavailable"),
+])
+def test_gemini_http_errors_include_safe_diagnostic(status, payload, expected):
+    from app.ai_engine import _provider_error
+
+    request = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:streamGenerateContent")
+    response = httpx.Response(status, request=request, json=payload)
+    mapped = _provider_error("gemini", httpx.HTTPStatusError("upstream error", request=request, response=response), secret="secret-value")
+    assert expected in str(mapped)
+    assert "secret-value" not in str(mapped)
+    assert f"HTTP {status}" in str(mapped)
+
+
+def test_gemini_retry_after_header_is_respected():
+    from app.ai_engine import _gemini_retry_after
+
+    request = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:streamGenerateContent")
+    response = httpx.Response(503, request=request, headers={"Retry-After": "7"})
+    error = httpx.HTTPStatusError("unavailable", request=request, response=response)
+    assert _gemini_retry_after(error) == 7.0
+
+
+def test_gemini_health_checks_selected_model(monkeypatch):
+    response = type("Response", (), {
+        "json": lambda self: {"models": [{"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}]},
+        "raise_for_status": lambda self: None,
+    })()
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs["timeout"].read == 20
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def get(self, *args, **kwargs): return response
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    config = ProviderConfig("gemini", "gemini-3.8-flash", "https://generativelanguage.test/v1beta", "test-key")
+    result = asyncio.run(_ADAPTERS["gemini"].check(config))
+    assert result["available"] is True
+    assert result["message"] == "Connected to Gemini (gemini-3.8-flash)."
+
+
+def test_gemini_health_reports_model_not_enabled(monkeypatch):
+    response = type("Response", (), {
+        "json": lambda self: {"models": [{"name": "models/gemini-3.8-flash"}]},
+        "raise_for_status": lambda self: None,
+    })()
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def get(self, *args, **kwargs): return response
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    config = ProviderConfig("gemini", "gemini-3-not-enabled", "https://generativelanguage.test/v1beta", "test-key")
+    result = asyncio.run(_ADAPTERS["gemini"].check(config))
+    assert result["available"] is False
+    assert "not available to this key" in result["message"]
+
+
+def test_gemini_health_rejects_model_without_generate_content(monkeypatch):
+    response = type("Response", (), {
+        "json": lambda self: {"models": [{"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["embedContent"]}]},
+        "raise_for_status": lambda self: None,
+    })()
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return None
+        async def get(self, *args, **kwargs): return response
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    result = asyncio.run(_ADAPTERS["gemini"].check(ProviderConfig(
+        "gemini", "gemini-3.8-flash", "https://generativelanguage.test/v1beta", "test-key",
+    )))
+    assert result["available"] is False
+    assert "does not support generateContent" in result["message"]
+
+
+def _gemini_http_response(status, message="model is experiencing high demand", retry_after=None, lines=None, fail_after_lines=False):
+    request = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:streamGenerateContent")
+    body = httpx.Response(status, request=request, json={
+        "error": {"code": status, "status": "UNAVAILABLE", "message": message},
+    }, headers={"Retry-After": retry_after} if retry_after is not None else {})
+
+    class Response:
+        is_error = status >= 400
+        headers = body.headers
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): await body.aread()
+        def raise_for_status(self): body.raise_for_status()
+        async def aiter_lines(self):
+            for line in lines or []:
+                yield line
+            if fail_after_lines:
+                raise httpx.HTTPStatusError("late stream error", request=request, response=body)
+
+    return Response()
+
+
+def _gemini_response_client_factory(responses):
+    calls = {"count": 0}
+    class Client:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, *args, **kwargs):
+            response = responses[min(calls["count"], len(responses) - 1)]
+            calls["count"] += 1
+            return response
+    return Client, calls
+
+
+def test_gemini_retries_503_and_succeeds_on_third_attempt(monkeypatch):
+    from app.ai_engine import ProviderNotice
+
+    responses = [
+        _gemini_http_response(503, retry_after="0"),
+        _gemini_http_response(503),
+        _gemini_http_response(200, lines=['data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}']),
+    ]
+    client, calls = _gemini_response_client_factory(responses)
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", client)
+    monkeypatch.setattr("app.ai_engine._gemini_retry_delay", lambda attempt: 0)
+    config = ProviderConfig("gemini", "gemini-test", "https://generativelanguage.test/v1beta", "test-key")
+
+    chunks = asyncio.run(_collect(_ADAPTERS["gemini"].stream(
+        config, config.model, [{"role": "user", "content": "hi"}],
+    )))
+
+    assert isinstance(chunks[0], ProviderNotice)
+    assert chunks[0].details == "Gemini is temporarily overloaded. Retrying..."
+    assert isinstance(chunks[1], ProviderNotice)
+    assert chunks[2] == "hello"
+    assert calls["count"] == 3
+
+
+def test_gemini_exhausted_503_preserves_status_and_google_details(monkeypatch):
+    from app.ai_engine import AIEngine, _ADAPTERS
+
+    client, calls = _gemini_response_client_factory([
+        _gemini_http_response(503, "model is experiencing high demand") for _ in range(3)
+    ])
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", client)
+    monkeypatch.setattr("app.ai_engine._gemini_retry_delay", lambda attempt: 0)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, "gemini-test"))
+    events = asyncio.run(_collect(AIEngine().stream(
+        [{"role": "user", "content": "hi"}], mode="cloud-only", provider="gemini",
+    )))
+
+    assert calls["count"] == 3
+    assert sum(event["type"] == "status" for event in events) == 2
+    assert events[-1]["type"] == "error"
+    assert "temporarily unavailable (HTTP 503)" in events[-1]["details"]
+    assert "UNAVAILABLE" in events[-1]["details"]
+    assert "high demand" in events[-1]["details"]
+
+
+def test_gemini_does_not_retry_after_first_streamed_chunk(monkeypatch):
+    client, calls = _gemini_response_client_factory([_gemini_http_response(
+        200,
+        lines=['data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}'],
+        fail_after_lines=True,
+    )])
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", client)
+    monkeypatch.setattr("app.ai_engine._gemini_retry_delay", lambda attempt: 0)
+    config = ProviderConfig("gemini", "gemini-test", "https://generativelanguage.test/v1beta", "test-key")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(_collect(_ADAPTERS["gemini"].stream(
+            config, config.model, [{"role": "user", "content": "hi"}],
+        )))
+    assert calls["count"] == 1
+
+
+def test_automatic_local_fallback_requires_local_desktop_and_available_ollama(monkeypatch):
+    from app.ai_engine import AIEngine
+
+    client, _ = _gemini_response_client_factory([
+        _gemini_http_response(503) for _ in range(3)
+    ])
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", client)
+    monkeypatch.setattr("app.ai_engine._gemini_retry_delay", lambda attempt: 0)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: _configured_provider(name, f"{name}-model"))
+    ollama = FakeAdapter(["local answer"])
+    monkeypatch.setitem(_ADAPTERS, "ollama", ollama)
+
+    blocked = asyncio.run(_collect(AIEngine().stream(
+        [{"role": "user", "content": "hi"}], mode="automatic", provider="gemini",
+    )))
+    assert ollama.calls == []
+    assert blocked[-1]["type"] == "error"
+
+    allowed = asyncio.run(_collect(AIEngine().stream(
+        [{"role": "user", "content": "hi"}], mode="automatic", provider="gemini",
+        allow_local_fallback=True,
+    )))
+    assert ollama.calls
+    assert ollama.check_calls == ["ollama"]
+    assert allowed[-1]["type"] == "done"
+    assert any(event.get("type") == "fallback" for event in allowed)
+
+    class UnavailableOllama(FakeAdapter):
+        async def check(self, config):
+            self.check_calls.append(config.name)
+            return {"provider": config.name, "available": False, "message": "Model is not installed."}
+
+    unavailable_local = UnavailableOllama(["must not be generated"])
+    monkeypatch.setitem(_ADAPTERS, "ollama", unavailable_local)
+    unavailable = asyncio.run(_collect(AIEngine().stream(
+        [{"role": "user", "content": "hi"}], mode="automatic", provider="gemini",
+        allow_local_fallback=True,
+    )))
+    assert unavailable_local.check_calls == ["ollama"]
+    assert unavailable_local.calls == []
+    assert unavailable[-1]["type"] == "error"
+    assert "Model is not installed" in unavailable[-1]["details"]
+
+
 def test_selected_cloud_provider_failure_is_reported(monkeypatch):
     unavailable = FakeAdapter([], httpx.ConnectError("unavailable"))
 
@@ -125,6 +393,205 @@ def test_selected_cloud_provider_failure_is_reported(monkeypatch):
             provider="gemini",
             model="gemini-test",
         ))
+
+
+def test_ollama_retries_transient_http_failure_before_content(monkeypatch):
+    from app.ai_engine import _ADAPTERS
+
+    attempts = {"count": 0}
+    request = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+    failure = httpx.Response(503, request=request, json={"error": "runner temporarily unavailable"})
+
+    class StreamResponse:
+        def __init__(self, status, lines=()):
+            self.is_error = status >= 400
+            self.headers = {}
+            self.lines = lines
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): return await failure.aread()
+        def raise_for_status(self):
+            if self.is_error:
+                failure.raise_for_status()
+        async def aiter_lines(self):
+            for line in self.lines:
+                yield line
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, *args, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return StreamResponse(503)
+            return StreamResponse(200, [
+                '{"message":{"content":"{"},"done":false}',
+                '{"message":{"content":"\\\"ok\\\"}"},"done":true,"done_reason":"stop"}',
+            ])
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    async def no_sleep(*_):
+        return None
+    monkeypatch.setattr("app.ai_engine.asyncio.sleep", no_sleep)
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    chunks = asyncio.run(_collect(_ADAPTERS["ollama"].stream(
+        config, config.model, [{"role": "user", "content": "hi"}],
+    )))
+    from app.ai_engine import ProviderNotice
+    assert isinstance(chunks[0], ProviderNotice)
+    assert "".join(item for item in chunks if isinstance(item, str)) == '{"ok"}'
+    assert attempts["count"] == 2
+
+
+def test_ollama_does_not_retry_after_delivering_partial_content(monkeypatch):
+    from app.ai_engine import _ADAPTERS
+
+    calls = {"count": 0}
+    request = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+    failure = httpx.Response(503, request=request, json={"error": "temporary failure"})
+
+    class StreamResponse:
+        is_error = False
+        headers = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): return b""
+        def raise_for_status(self): pass
+        async def aiter_lines(self):
+            yield '{"message":{"content":"partial"},"done":false}'
+            raise httpx.HTTPStatusError("stream interrupted", request=request, response=failure)
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, *args, **kwargs):
+            calls["count"] += 1
+            return StreamResponse()
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    with pytest.raises(AIEngineError, match="temporary HTTP 503"):
+        asyncio.run(_collect(_ADAPTERS["ollama"].stream(
+            config, config.model, [{"role": "user", "content": "hi"}],
+        )))
+    assert calls["count"] == 1
+
+
+def test_ollama_rejects_truncated_and_empty_completions(monkeypatch):
+    from app.ai_engine import _ADAPTERS
+
+    class Response:
+        is_error = False
+        headers = {}
+        def __init__(self, lines): self.lines = lines
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): return b""
+        def raise_for_status(self): pass
+        async def aiter_lines(self):
+            for line in self.lines:
+                yield line
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, *args, **kwargs): return Response(['{"message":{"content":"partial"},"done":false}'])
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    with pytest.raises(AIEngineError, match="completion marker"):
+        asyncio.run(_collect(_ADAPTERS["ollama"].stream(
+            config, config.model, [{"role": "user", "content": "hi"}],
+        )))
+
+    class EmptyClient(Client):
+        def stream(self, *args, **kwargs): return Response(['{"done":true,"done_reason":"stop"}'])
+
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", EmptyClient)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: config)
+    with pytest.raises(AIEngineError, match="empty response"):
+        asyncio.run(AIEngine().generate([{"role": "user", "content": "hi"}], mode="local-only"))
+
+
+def test_ollama_json_response_mode_is_forwarded_for_coder_requests(monkeypatch):
+    from app.ai_engine import _ADAPTERS
+
+    captured = {}
+    class Response:
+        is_error = False
+        headers = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): return b""
+        def raise_for_status(self): pass
+        async def aiter_lines(self):
+            yield '{"message":{"content":"{\\\"action\\\":null,\\\"is_complete\\\":true,\\\"thought\\\":\\\"done\\\"}"},"done":true}'
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, method, url, **kwargs):
+            captured.update(method=method, url=url, **kwargs)
+            return Response()
+
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: config)
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "return JSON"}],
+        mode="local-only", response_format="json",
+    ))
+    assert result.text.startswith("{")
+    assert captured["json"]["format"] == "json"
+    assert captured["json"]["options"]["num_ctx"] == 8192
+
+
+def test_ollama_retries_timeout_before_content(monkeypatch):
+    from app.ai_engine import _ADAPTERS
+
+    calls = {"count": 0}
+
+    class Response:
+        is_error = False
+        headers = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def aread(self): return b""
+        def raise_for_status(self): pass
+        async def aiter_lines(self):
+            yield '{"message":{"content":"ok"},"done":true,"done_reason":"stop"}'
+
+    class StreamRequest:
+        def __init__(self, should_timeout): self.should_timeout = should_timeout
+        async def __aenter__(self):
+            if self.should_timeout:
+                raise httpx.ReadTimeout("local Ollama did not respond")
+            return Response()
+        async def __aexit__(self, *args): return False
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def stream(self, *args, **kwargs):
+            calls["count"] += 1
+            return StreamRequest(calls["count"] == 1)
+
+    async def no_sleep(*_): return None
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    monkeypatch.setattr("app.ai_engine.asyncio.sleep", no_sleep)
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    chunks = asyncio.run(_collect(_ADAPTERS["ollama"].stream(
+        config, config.model, [{"role": "user", "content": "hi"}],
+    )))
+    from app.ai_engine import ProviderNotice
+    assert isinstance(chunks[0], ProviderNotice)
+    assert chunks[1:] == ["ok"]
+    assert calls["count"] == 2
 
 
 def test_cloud_only_uses_only_gemini(monkeypatch):
@@ -192,6 +659,7 @@ def test_automatic_prefers_ollama_then_falls_back_to_gemini(monkeypatch):
     result = asyncio.run(AIEngine().generate(
         [{"role": "user", "content": "request"}],
         mode="automatic",
+        allow_local_fallback=True,
     ))
 
     assert result.provider == "gemini"
@@ -244,6 +712,7 @@ def test_anthropic_payload_moves_system_out_and_opens_with_a_user_turn():
 class _FakeSSEResponse:
     def __init__(self, lines):
         self.lines = lines
+        self.is_error = False
 
     def raise_for_status(self):
         return None
