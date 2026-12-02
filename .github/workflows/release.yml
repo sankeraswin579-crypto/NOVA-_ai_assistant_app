@@ -40,7 +40,9 @@ jobs:
 
       - name: Run backend tests
         shell: pwsh
-        run: .venv\Scripts\python.exe -m pytest -q
+        run: |
+          .venv\Scripts\python.exe -m pip install -r requirements-test.txt
+          .venv\Scripts\python.exe -m pytest -q
         working-directory: backend
 
       - name: Install frontend and desktop dependencies

@@ -203,6 +203,7 @@ Set `NOVA_CORS_ORIGINS` to a comma-separated list of exact frontend origins; inc
 ```powershell
 cd backend
 .\.venv\Scripts\Activate.ps1
+pip install -r requirements-test.txt
 pytest -q
 ```
 
