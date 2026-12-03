@@ -14,10 +14,10 @@ from sqlalchemy import desc
 import json
 from .config import settings
 from .database import SessionLocal, ensure_schema, get_db
-from .models import AgentRun, Conversation, Message, Note, Document, ProjectMemory, CodingTask, CodingTaskEvent, CodingCheckpoint
+from .models import AgentRun, Conversation, Message, Note, UserMemory, Document, ProjectMemory, CodingTask, CodingTaskEvent, CodingCheckpoint
 from .schemas import (
     AgentExecutionRequest, AgentRunCreate, AgentRunEventCreate, AgentRunOut,
-    AgentRunStatusUpdate, ChatRequest, ConversationOut, NoteIn, NoteOut,
+    AgentRunStatusUpdate, ChatRequest, ConversationOut, NoteIn, NoteOut, UserMemoryIn, UserMemoryOut,
     DocumentIn, ProjectMemoryIn, ProjectMemoryOut, ProjectProposalOut, ProjectProposalRequest,
     ProjectTestExplanationRequest, RepositoryIndexRequest,
     WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
@@ -235,10 +235,10 @@ def _safe_stream_error(error: Exception) -> str:
     message = re.sub(r"(?i)(api[_ -]?key\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", message)
     return message[:500] or "The coding task failed unexpectedly. Check the local Nova API logs."
 
-def _system_prompt(project_name: str | None, project_files: list[dict]) -> str:
-    from .assistant import SYSTEM_PROMPT
+def _system_prompt(project_name: str | None, project_files: list[dict], memory_notes=None) -> str:
+    from .assistant import SYSTEM_PROMPT, _memory_context
 
-    content = SYSTEM_PROMPT
+    content = SYSTEM_PROMPT + _memory_context(memory_notes)
     if project_files:
         context = "\n\n".join(f"--- {file['path']} ---\n{file['content']}" for file in project_files)
         content += (
@@ -249,6 +249,95 @@ def _system_prompt(project_name: str | None, project_files: list[dict]) -> str:
             f"{context}"
         )
     return content
+
+def _persistent_context(
+    db: Session,
+    current_conversation_id: int | None = None,
+    current_message: str = "",
+) -> list[tuple[str, str]]:
+    """Recall saved facts plus recent and relevant turns from other conversations."""
+    memories = db.query(UserMemory).order_by(UserMemory.updated_at.desc()).limit(30).all()
+    context = [("Remembered about the user", item.content) for item in memories]
+
+    query_terms = {
+        token.casefold() for token in re.findall(r"[\w'-]{3,}", current_message)
+        if token.casefold() not in {"what", "when", "where", "which", "would", "could", "should", "please", "about", "that", "this", "with", "from", "have", "your", "tell", "more"}
+    }
+    rows = db.query(Message, Conversation.title).join(
+        Conversation, Message.conversation_id == Conversation.id
+    )
+    if current_conversation_id is not None:
+        rows = rows.filter(Message.conversation_id != current_conversation_id)
+    rows = rows.order_by(Message.created_at.desc(), Message.id.desc()).limit(2000).all()
+    safe_rows = [
+        (message, title) for message, title in rows
+        if message.content.strip() and not _contains_sensitive_project_value(message.content)
+    ]
+    recent = safe_rows[:6]
+    ranked = sorted(
+        safe_rows,
+        key=lambda item: sum(
+            1 for term in query_terms
+            if term in item[0].content.casefold()
+        ),
+        reverse=True,
+    )
+    selected = []
+    seen = set()
+    for message, title in recent + [item for item in ranked if query_terms and sum(1 for term in query_terms if term in item[0].content.casefold()) > 0][:8]:
+        if message.id in seen:
+            continue
+        seen.add(message.id)
+        context.append((
+            f"Past chat: {title} ({message.role})",
+            message.content[:1200],
+        ))
+    return context
+
+def _remember_explicit_request(db: Session, message: str) -> None:
+    match = re.match(r"^\s*(?:please\s+)?remember(?:\s+that)?\s+(.+?)\s*[.!?]*\s*$", message, re.IGNORECASE | re.DOTALL)
+    if not match:
+        return
+    content = match.group(1).strip()
+    if not content or len(content) > 2000 or _contains_sensitive_project_value(content):
+        return
+    exists = db.query(UserMemory).filter(UserMemory.content.ilike(content)).first()
+    if not exists:
+        db.add(UserMemory(content=content))
+        db.commit()
+
+def _forget_explicit_request(db: Session, message: str) -> None:
+    match = re.match(r"^\s*(?:please\s+)?forget(?:\s+that)?\s+(.+?)\s*[.!?]*\s*$", message, re.IGNORECASE | re.DOTALL)
+    if not match:
+        return
+    target = match.group(1).strip().casefold()
+    for memory in db.query(UserMemory).all():
+        if memory.content.casefold() == target:
+            db.delete(memory)
+    db.commit()
+
+@app.get("/api/memories", response_model=list[UserMemoryOut])
+def list_memories(db: Session = Depends(get_db)):
+    return db.query(UserMemory).order_by(UserMemory.updated_at.desc()).all()
+
+@app.post("/api/memories", response_model=UserMemoryOut)
+def create_memory(payload: UserMemoryIn, db: Session = Depends(get_db)):
+    if _contains_sensitive_project_value(payload.content):
+        raise HTTPException(422, "Memories cannot contain credentials or secrets.")
+    memory = UserMemory(content=payload.content.strip())
+    db.add(memory)
+    db.commit()
+    db.refresh(memory)
+    return memory
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory(memory_id: int = ApiPath(gt=0), db: Session = Depends(get_db)):
+    memory = db.query(UserMemory).filter(UserMemory.id == memory_id).first()
+    if not memory:
+        raise HTTPException(404, "Memory not found.")
+    db.delete(memory)
+    db.commit()
+    return {"deleted": True}
 
 def _writer_messages(payload: WriterRequest, sources: list[dict]) -> list[dict[str, str]]:
     action_instructions = {
@@ -308,6 +397,15 @@ async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get
         Message.conversation_id == conversation.id
     ).order_by(Message.id.asc()).all()
     history = [{"role": m.role, "content": m.content} for m in history_rows]
+    from .models import Note
+    saved_notes = [
+        (note.title, note.content[:3000])
+        for note in db.query(Note).order_by(Note.updated_at.desc()).limit(20).all()
+        if note.content.strip()
+    ]
+    _remember_explicit_request(db, payload.message)
+    _forget_explicit_request(db, payload.message)
+    memory_notes = _persistent_context(db, conversation.id, payload.message) + saved_notes
     user_msg = Message(conversation_id=conversation.id, role="user", content=payload.message)
     db.add(user_msg)
     db.commit()
@@ -322,6 +420,7 @@ async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get
             provider=payload.provider,
             model=payload.model,
             allow_local_fallback=is_local_project_request(request),
+            memory_notes=memory_notes,
         )
     except AIEngineError as error:
         raise HTTPException(error.status_code, str(error)) from error
@@ -349,9 +448,18 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
         Message.conversation_id == conversation_id
     ).order_by(Message.id.asc()).all()
     history = [{"role": row.role, "content": row.content} for row in history_rows]
+    from .models import Note
+    saved_notes = [
+        (note.title, note.content[:3000])
+        for note in db.query(Note).order_by(Note.updated_at.desc()).limit(20).all()
+        if note.content.strip()
+    ]
+    _remember_explicit_request(db, payload.message)
+    _forget_explicit_request(db, payload.message)
+    memory_notes = _persistent_context(db, conversation_id, payload.message) + saved_notes
     db.add(Message(conversation_id=conversation_id, role="user", content=payload.message))
     db.commit()
-    messages = [{"role": "system", "content": _system_prompt(payload.project_name, files)}]
+    messages = [{"role": "system", "content": _system_prompt(payload.project_name, files, memory_notes)}]
     messages.extend(history[-12:])
     messages.append({"role": "user", "content": payload.message})
     mode = "local-only" if files else payload.mode or settings.ai_default_mode
@@ -957,15 +1065,27 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
         except ValueError as error:
             logger.warning("Coding task validation failed: %s", error)
             yield _event({"type": "error", "details": str(error)})
+            db.expire_all()
+            latest = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+            if latest:
+                yield _event({"type": "task_update", "task": serialize_coding_task(latest)})
         except AIEngineError as error:
             logger.warning("Coding task AI operation failed: %s", error)
             yield _event({"type": "error", "details": str(error)})
+            db.expire_all()
+            latest = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+            if latest:
+                yield _event({"type": "task_update", "task": serialize_coding_task(latest)})
         except asyncio.CancelledError:
             logger.info("Coding task stream cancelled by the client (task_id=%s).", task_id)
             raise
         except Exception as error:
             logger.exception("Unexpected autonomous coding task failure (task_id=%s).", task_id)
             yield _event({"type": "error", "details": _safe_stream_error(error)})
+            db.expire_all()
+            latest = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+            if latest:
+                yield _event({"type": "task_update", "task": serialize_coding_task(latest)})
         finally:
             if task_future is not None and not task_future.done():
                 task_future.cancel()

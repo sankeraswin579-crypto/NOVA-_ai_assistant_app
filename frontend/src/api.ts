@@ -1,5 +1,7 @@
 const CONFIGURED_API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
-export const LOCAL_API_BASE_URL = 'http://127.0.0.1:8765'
+export const LOCAL_API_BASE_URL = typeof window !== 'undefined'
+  ? window.novaDesktop?.localApiBaseUrl || 'http://127.0.0.1:8765'
+  : 'http://127.0.0.1:8765'
 let configuredApi: string | null = null
 
 export class ApiError extends Error {
@@ -18,8 +20,8 @@ function isLoopbackHostname(hostname: string): boolean {
 }
 
 function getDefaultApiBaseUrl(): string {
-  if (CONFIGURED_API) return CONFIGURED_API
   if (isNovaDesktopApp()) return LOCAL_API_BASE_URL
+  if (CONFIGURED_API) return CONFIGURED_API
   if (typeof window !== 'undefined' && window.location) {
     return isLoopbackHostname(window.location.hostname) ? LOCAL_API_BASE_URL : window.location.origin
   }
@@ -129,6 +131,11 @@ export type AIStreamEvent = {
   provider?: string
   model?: string
   details?: string
+  message?: string
+  category?: string
+  operation?: string
+  retry_count?: number
+  task?: unknown
   conversation_id?: number
   sources?: { filename: string; chunk: number }[]
 }
@@ -171,7 +178,6 @@ export async function streamApi(
   const dispatch = (line: string) => {
     if (!line.startsWith('data:')) return
     const event = JSON.parse(line.slice(5).trim()) as AIStreamEvent
-    if (event.type === 'error') throw new Error(event.details || 'AI generation failed.')
     onEvent(event)
   }
   while (true) {

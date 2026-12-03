@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('novaDesktop', {
   platform: process.platform,
   desktop: true,
+  localApiBaseUrl: `http://127.0.0.1:${process.env.NOVA_API_PORT || 8765}`,
   getApiUrl: () => ipcRenderer.invoke('nova:get-api-url'),
   setApiUrl: (url) => ipcRenderer.invoke('nova:set-api-url', url),
   discoverOllamaModels: () => ipcRenderer.invoke('nova:discover-ollama-models'),

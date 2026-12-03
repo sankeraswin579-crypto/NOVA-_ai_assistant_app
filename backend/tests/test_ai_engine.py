@@ -684,6 +684,28 @@ def test_ollama_json_response_mode_is_forwarded_for_coder_requests(monkeypatch):
     assert captured["json"]["options"]["num_ctx"] == 8192
 
 
+def test_gemini_coding_generation_requests_json_mime_type(monkeypatch):
+    from app.ai_engine import AIEngine, AIResult
+
+    captured = {}
+
+    class JsonGemini:
+        async def stream(self, config, model, messages, usage=None, response_format=None):
+            captured["response_format"] = response_format
+            yield '{"thought":"ok","action":null,"is_complete":true}'
+
+        async def check(self, config):
+            return {"provider": "gemini", "available": True, "message": "ready"}
+
+    monkeypatch.setitem(_ADAPTERS, "gemini", JsonGemini())
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: ProviderConfig("gemini", "gemini-test", "https://provider.test", "test-key"))
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "return json"}], mode="cloud-only", provider="gemini", response_format="json",
+    ))
+    assert result.provider == "gemini"
+    assert captured["response_format"] == "json"
+
+
 def test_ollama_retries_timeout_before_content(monkeypatch):
     from app.ai_engine import _ADAPTERS
 

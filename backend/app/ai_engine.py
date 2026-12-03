@@ -527,6 +527,7 @@ class GeminiAdapter:
         model: str,
         messages: list[dict[str, str]],
         usage: dict | None = None,
+        response_format: str | None = None,
     ) -> AsyncIterator[str]:
         contents = []
         system = []
@@ -547,6 +548,8 @@ class GeminiAdapter:
             body["generationConfig"] = {
                 "thinkingConfig": {"thinkingLevel": settings.gemini_thinking_level}
             }
+        if response_format == "json":
+            body.setdefault("generationConfig", {})["responseMimeType"] = "application/json"
         endpoint = f"{config.base_url}/models/{model}:streamGenerateContent?alt=sse"
 
         attempt = 0
@@ -812,13 +815,15 @@ class AIEngine:
             usage: dict = {}
             try:
                 if mode == "automatic" and name == "ollama":
-                    local_status = await _ADAPTERS[name].check(config)
+                    local_status = await _ADAPTERS[name].check(
+                        ProviderConfig(config.name, selected_model, config.base_url, config.api_key)
+                    )
                     if not local_status.get("available"):
                         last_error = AIEngineError(local_status.get("message") or "Local Ollama is not available.")
                         if first_error is None:
                             first_error = str(last_error)
                         continue
-                stream_kwargs = {"response_format": response_format} if name == "ollama" and response_format else {}
+                stream_kwargs = {"response_format": response_format} if response_format and name in {"ollama", "gemini"} else {}
                 async for part in _ADAPTERS[name].stream(config, selected_model, messages, usage, **stream_kwargs):
                     if isinstance(part, ProviderNotice):
                         logger.info("%s", part.details)

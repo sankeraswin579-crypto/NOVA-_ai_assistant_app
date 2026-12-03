@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 from app.agents.tool_registry import ToolRegistry
-from app.agents.tool_schemas import RunCommandInput
+from app.agents.tool_schemas import RunCommandInput, TOOL_DEFINITIONS
 from app.agents.execution_loop import ExecutionLoop
 from app.agents.task_context import TaskContext
 from app.workspace.checkpoint_manager import (
@@ -27,6 +27,51 @@ def test_planner_preserves_provider_failure_instead_of_reporting_a_fallback_plan
     monkeypatch.setattr("app.agents.planner.engine.generate", failed_generation)
     with pytest.raises(AIEngineError, match="Gemini rate limit or quota reached"):
         asyncio.run(generate_initial_plan("Add a feature", "temporary", mode="cloud-only"))
+
+
+def test_planner_receives_workspace_file_inventory_and_avoids_auth_path_bias(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.agents.orchestrator import CodingAgentOrchestrator
+
+    (tmp_path / "greeter.py").write_text("def greet(name): return name\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Greeter\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_greeter.py").write_text("def test_greet(): pass\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=value\n", encoding="utf-8")
+    task = SimpleNamespace(project_name="", workspace_path=str(tmp_path))
+
+    summary = CodingAgentOrchestrator(db=None)._resolve_workspace_summary(task)
+
+    assert "greeter.py" in summary
+    assert "tests/test_greeter.py" in summary
+    assert "README.md" in summary
+    assert ".env" not in summary
+
+
+def test_execution_loop_requires_successful_read_before_existing_file_edits(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    target = tmp_path / "greeter.py"
+    target.write_text("def greet(name): return name\n", encoding="utf-8")
+    original = target.read_text(encoding="utf-8")
+
+    async def edit_without_read(*args, **kwargs):
+        return AIResult(json.dumps({
+            "thought": "I will edit the likely file.",
+            "action": {"tool": "edit_file", "parameters": {"path": "greeter.py", "proposed_content": "def greet(name): return name\n"}},
+            "completed_step_id": None,
+            "is_complete": False,
+        }), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", edit_without_read)
+    context = TaskContext(91, "Update the greeting", "greeter", str(tmp_path))
+    context.plan = [{"id": 1, "description": "Inspect and edit greeter.py", "status": "in_progress"}]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    assert asyncio.run(loop.step()) is True
+    assert context.tool_history[-1]["status"] == "error"
+    assert "Read 'greeter.py' successfully before editing" in context.tool_history[-1]["error"]
+    assert target.read_text(encoding="utf-8") == original
 
 
 def test_coding_agent_automatic_mode_enables_local_first_fallback(monkeypatch, tmp_path):
@@ -88,6 +133,14 @@ def test_tool_registry_overlay_and_patch_file(tmp_path):
     assert res2.status == "success"
     assert "return a + b" in res2.output["proposed_content"]
     assert res2.output["original_content"] == "def add(a, b):\n    return a - b\n"
+
+
+def test_model_tool_definitions_share_runtime_validation_constraints():
+    read_schema = next(item["parameters"] for item in TOOL_DEFINITIONS if item["name"] == "read_file")
+
+    assert read_schema["additionalProperties"] is False
+    assert {"minimum": 1, "type": "integer"} in read_schema["properties"]["line_start"]["anyOf"]
+    assert {"exclusiveMinimum": 0, "type": "integer"} in read_schema["properties"]["line_count"]["anyOf"]
 
 
 def test_tool_registry_patch_errors_and_delete_file(tmp_path):
@@ -221,17 +274,125 @@ def test_execution_loop_recovers_bad_arguments_and_stops_repeated_tool_calls(mon
     assert context.proposals["new.py"]["proposed_content"] == "VALUE = 1\n"
 
 
+def test_execution_loop_allows_repeated_successful_observations(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    responses = [
+        {"thought": "Read the project file.", "action": {"tool": "read_file", "parameters": {"path": "readme.md"}}, "is_complete": False},
+        {"thought": "Read it again to verify the contents.", "action": {"tool": "read_file", "parameters": {"path": "readme.md"}}, "is_complete": False},
+    ]
+    (tmp_path / "readme.md").write_text("hello\n", encoding="utf-8")
+
+    async def fake_generate(*args, **kwargs):
+        return AIResult(json.dumps(responses.pop(0)), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", fake_generate)
+    context = TaskContext(9, "Inspect a file", "temporary", str(tmp_path), max_iterations=3)
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    assert asyncio.run(loop.step()) is True
+    assert context.tool_history[-1]["status"] == "success"
+    assert asyncio.run(loop.step()) is True
+    assert context.tool_history[-1]["status"] == "success"
+
+
 def test_execution_loop_rejects_empty_and_incomplete_model_json(tmp_path):
     context = TaskContext(3, "Make a change", "temporary", str(tmp_path))
     loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
     with pytest.raises(ValueError, match="empty response"):
         loop._parse_model_response("")
-    with pytest.raises(ValueError, match="invalid JSON"):
+    with pytest.raises(ValueError, match="truncated JSON"):
         loop._parse_model_response('{"thought":"unfinished"')
     with pytest.raises(ValueError, match="missing required"):
         loop._parse_model_response('{"thought":"x"}')
     with pytest.raises(ValueError, match="omitted its action"):
         loop._parse_model_response('{"thought":"x","action":null,"is_complete":false}')
+
+
+def test_execution_loop_accepts_prose_and_fenced_json_but_rejects_multiple_objects(tmp_path):
+    loop = ExecutionLoop(TaskContext(3, "Inspect", "temporary", str(tmp_path)), ToolRegistry(str(tmp_path)))
+    valid = '{"thought":"ready","action":null,"is_complete":true}'
+    assert loop._parse_model_response(f"Result follows:\n{valid}\nDone.")["thought"] == "ready"
+    assert loop._parse_model_response(f"```json\n{valid}\n```")["is_complete"] is True
+    with pytest.raises(ValueError, match="multiple JSON objects"):
+        loop._parse_model_response(valid + "\n" + valid)
+
+
+def test_tool_registry_strict_arguments_ranges_paths_and_python_syntax(tmp_path):
+    registry = ToolRegistry(str(tmp_path))
+    extra = registry.execute("read_file", {"path": "missing.py", "surprise": True})
+    assert extra.status == "error"
+    assert "surprise" in extra.error
+    (tmp_path / "greeter.py").write_text("def greet(): pass\n", encoding="utf-8")
+    near_match = registry.execute("edit_file", {"path": "greet.py", "proposed_content": "def greet(): return 1\n"})
+    assert near_match.status == "error"
+    assert "Similar path: 'greeter.py'" in near_match.error
+    zero_range = registry.execute("read_file", {"path": "missing.py", "line_count": 0})
+    assert zero_range.status == "error"
+
+    (tmp_path / "folder").mkdir()
+    read_dir = registry.execute("read_file", {"path": "folder"})
+    assert read_dir.status == "error"
+    invalid_python = registry.execute("create_file", {"path": "bad.py", "content": "def index route():\n    pass\n"})
+    assert invalid_python.status == "error"
+    assert "invalid at line 1" in invalid_python.error
+    assert not (tmp_path / "bad.py").exists()
+
+
+def test_create_file_can_refine_a_staged_new_file_without_writing_workspace(tmp_path):
+    overlay = {}
+    registry = ToolRegistry(str(tmp_path), proposals_overlay=overlay)
+    first = registry.execute("create_file", {"path": "hello.py", "content": ""})
+    assert first.status == "success"
+    overlay["hello.py"] = first.output
+
+    refined = registry.execute(
+        "create_file",
+        {"path": "hello.py", "content": "def greet(name: str) -> str:\n    return f'Hello, {name}!'\n"},
+    )
+    assert refined.status == "success"
+    assert refined.output["proposed_content"].startswith("def greet")
+    assert not (tmp_path / "hello.py").exists()
+
+
+def test_plan_progress_requires_successful_explicit_step_evidence(tmp_path):
+    context = TaskContext(3, "Inspect", "temporary", str(tmp_path))
+    context.plan = [
+        {"id": 1, "description": "Inspect", "status": "in_progress"},
+        {"id": 2, "description": "Verify", "status": "pending"},
+    ]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+    loop._advance_plan(tool_succeeded=True)
+    assert context.plan[0]["status"] == "in_progress"
+    loop._advance_plan(completed_step_id=1, tool_succeeded=False)
+    assert context.plan[0]["status"] == "in_progress"
+    loop._advance_plan(completed_step_id=1, tool_succeeded=True)
+    assert context.plan[0]["status"] == "completed"
+    assert context.plan[1]["status"] == "in_progress"
+
+
+def test_execution_loop_applies_completion_evidence_from_previous_tool_result(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    responses = [
+        {"thought": "Stage the requested file.", "action": {"tool": "create_file", "parameters": {"path": "hello.py", "content": "VALUE = 1\n"}}, "completed_step_id": None, "is_complete": False},
+        {"thought": "The proposal is staged and the step is complete.", "action": None, "completed_step_id": 1, "is_complete": True, "summary": "Proposal ready."},
+    ]
+
+    async def fake_generate(*args, **kwargs):
+        return AIResult(json.dumps(responses.pop(0)), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", fake_generate)
+    context = TaskContext(8, "Stage hello.py", "temporary", str(tmp_path))
+    context.plan = [{"id": 1, "description": "Stage hello.py", "status": "in_progress"}]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path), proposals_overlay=context.proposals))
+
+    assert asyncio.run(loop.step()) is True
+    assert context.plan[0]["status"] == "in_progress"
+    assert asyncio.run(loop.step()) is False
+    assert context.plan[0]["status"] == "completed"
+    assert context.status == "awaiting_approval"
+    assert not (tmp_path / "hello.py").exists()
 
 
 def test_checkpoint_apply_and_rollback_round_trip(tmp_path):
@@ -305,8 +466,10 @@ def test_create_and_list_items():
     outputs = [
         {"tool": "create_file", "parameters": {"path": "app.py", "content": app_source}},
         {"tool": "create_file", "parameters": {"path": "test_app.py", "content": tests_source}},
-        {"tool": "delete_file", "parameters": {"path": "obsolete.py"}},
-        {"thought": "Initial implementation is ready for review.", "action": None, "is_complete": True, "summary": "CRUD files are ready for review."},
+        {"tool": "read_file", "parameters": {"path": "obsolete.py"}},
+        {"tool": "delete_file", "parameters": {"path": "obsolete.py"}, "completed_step_id": 1},
+        {"thought": "Initial implementation is ready for review.", "action": None, "completed_step_id": 1, "is_complete": True, "summary": "CRUD files are ready for review."},
+        {"tool": "read_file", "parameters": {"path": "app.py"}},
         {"tool": "patch_file", "parameters": {
             "path": "app.py",
             "search": '@app.post("/items")',
@@ -324,7 +487,12 @@ def list_items():
     async def fake_generate(*args, **kwargs):
         payload = outputs.pop(0)
         if "tool" in payload:
-            result = {"thought": "Implementing one reviewed change.", "action": payload, "is_complete": False}
+            result = {
+                "thought": "Implementing one reviewed change.",
+                "action": {"tool": payload["tool"], "parameters": payload["parameters"]},
+                "completed_step_id": payload.get("completed_step_id"),
+                "is_complete": False,
+            }
         else:
             result = payload
         return AIResult(json.dumps(result), "ollama", "llama3.2:3b")
@@ -332,8 +500,7 @@ def list_items():
     monkeypatch.setattr("app.agents.execution_loop.engine.generate", fake_generate)
     context = TaskContext(44, "Create and test a Flask SQLite CRUD API.", "crud", str(tmp_path), max_iterations=12)
     context.plan = [
-        {"id": 1, "description": "Create Flask CRUD app", "status": "in_progress"},
-        {"id": 2, "description": "Add tests and verify", "status": "pending"},
+        {"id": 1, "description": "Stage the initial reviewable proposal set", "status": "in_progress"},
     ]
     registry = ToolRegistry(str(tmp_path), proposals_overlay=context.proposals)
     loop = ExecutionLoop(context, registry)
@@ -375,6 +542,9 @@ def list_items():
     context.status = "executing"
 
     # The agent uses the failed test result to stage a focused patch, pending another approval.
+    assert asyncio.run(loop.step()) is True  # repair workflow re-reads the file before editing
+    assert context.tool_history[-1]["tool"] == "read_file"
+    assert context.tool_history[-1]["status"] == "success"
     assert asyncio.run(loop.step()) is True
     assert "list_items" in context.proposals["app.py"]["proposed_content"]
     assert app_source in context.proposals["app.py"]["original_content"]

@@ -4,6 +4,7 @@ A cinematic dark-mode AI workspace with a React web UI, FastAPI backend, SQLite 
 
 ## Features
 - Chat workspace with conversation history persisted in SQLite
+- Persistent assistant memory across chats: Nova recalls saved facts plus relevant excerpts from earlier conversations; say “Remember that …” to save an explicit fact and “Forget …” to remove it
 - Central AI engine with Ollama, Google Gemini, OpenAI, Groq, and Anthropic provider routing, with per-call token usage where the provider reports it
 - Streaming chat and Writer actions with provider health checks and explicit local/cloud modes
 - Strict local-only default; cloud requests require an explicit mode change

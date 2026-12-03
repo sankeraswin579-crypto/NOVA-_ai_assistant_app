@@ -63,6 +63,7 @@ def test_local_only_task_can_be_planned_without_cloud_consent(tmp_path, monkeypa
 
     assert response.status_code == 200
     assert response.json()["plan"][0]["description"] == "Inspect the workspace"
+    assert response.json()["status"] == "planned"
     assert response.json()["cloud_context_consent"] is False
 
 

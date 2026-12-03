@@ -1,20 +1,24 @@
 from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-class ReadFileInput(BaseModel):
+class StrictToolModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ReadFileInput(StrictToolModel):
     path: str = Field(description="Relative path of the project file to read.")
-    line_start: int | None = Field(default=None, description="1-based start line number to begin reading from.")
-    line_count: int | None = Field(default=None, description="Number of lines to read.")
+    line_start: int | None = Field(default=None, ge=1, description="1-based start line number to begin reading from.")
+    line_count: int | None = Field(default=None, gt=0, description="Number of lines to read.")
 
 
-class CreateFileInput(BaseModel):
+class CreateFileInput(StrictToolModel):
     path: str = Field(description="Relative path of the new file to create.")
     content: str = Field(description="Complete source code content for the new file.")
     overwrite: bool = Field(default=False, description="Set true to overwrite if file already exists.")
 
 
-class EditFileInput(BaseModel):
+class EditFileInput(StrictToolModel):
     path: str = Field(description="Relative path of the existing project file to modify.")
     proposed_content: str = Field(description="Complete replacement source code for the file.")
     original_content_hash: str | None = Field(
@@ -23,7 +27,7 @@ class EditFileInput(BaseModel):
     )
 
 
-class PatchFileInput(BaseModel):
+class PatchFileInput(StrictToolModel):
     path: str = Field(description="Relative path of the existing project file to patch.")
     search: str = Field(min_length=1, description="Exact existing text block to replace.")
     replace: str = Field(description="Replacement text block.")
@@ -34,7 +38,7 @@ class PatchFileInput(BaseModel):
     )
 
 
-class DeleteFileInput(BaseModel):
+class DeleteFileInput(StrictToolModel):
     path: str = Field(description="Relative path of the project file to delete.")
     original_content_hash: str | None = Field(
         default=None,
@@ -42,28 +46,28 @@ class DeleteFileInput(BaseModel):
     )
 
 
-class SearchFilesInput(BaseModel):
+class SearchFilesInput(StrictToolModel):
     query: str = Field(description="Search string or regex pattern.")
     is_regex: bool = Field(default=False, description="Set true if query is a regular expression.")
     file_pattern: str | None = Field(default=None, description="Optional path substring filter, e.g. 'src/' or '.ts'.")
     max_results: int = Field(default=50, ge=1, le=100, description="Maximum matches to return.")
 
 
-class ListDirectoryInput(BaseModel):
+class ListDirectoryInput(StrictToolModel):
     path: str = Field(default=".", description="Relative directory path to inspect.")
     depth: int = Field(default=2, ge=0, le=5, description="Directory traversal depth.")
 
 
-class GitStatusInput(BaseModel):
+class GitStatusInput(StrictToolModel):
     include_untracked: bool = Field(default=True, description="Include untracked files in status output.")
 
 
-class GitDiffInput(BaseModel):
+class GitDiffInput(StrictToolModel):
     path: str | None = Field(default=None, description="Optional relative file path to limit diff output.")
     staged: bool = Field(default=False, description="Show staged (--cached) diff instead of working tree diff.")
 
 
-class GitLogInput(BaseModel):
+class GitLogInput(StrictToolModel):
     limit: int = Field(default=10, ge=1, le=50, description="Number of recent commits to display.")
 
 
@@ -101,7 +105,7 @@ ALLOWED_COMMAND_PREFIXES = (
 FORBIDDEN_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "&", "%", "!", "^", "\0", "\n", "\r")
 
 
-class RunCommandInput(BaseModel):
+class RunCommandInput(StrictToolModel):
     command: str = Field(description="Command to execute. Must match an allow-listed prefix with no shell chaining.")
     timeout: int = Field(default=60, ge=5, le=180, description="Max seconds to wait for the command.")
 
@@ -113,7 +117,7 @@ class RunCommandInput(BaseModel):
         return value
 
 
-class ToolCall(BaseModel):
+class ToolCall(StrictToolModel):
     tool: Literal[
         "read_file",
         "create_file",
@@ -284,3 +288,23 @@ TOOL_DEFINITIONS = [
         },
     },
 ]
+
+# Keep the model-facing contract aligned with runtime validation. The hand-written
+# descriptions above remain useful, but parameter constraints come from the same
+# Pydantic models used by ToolRegistry.
+TOOL_INPUT_MODELS: dict[str, type[StrictToolModel]] = {
+    "read_file": ReadFileInput,
+    "create_file": CreateFileInput,
+    "edit_file": EditFileInput,
+    "patch_file": PatchFileInput,
+    "delete_file": DeleteFileInput,
+    "search_files": SearchFilesInput,
+    "list_directory": ListDirectoryInput,
+    "run_command": RunCommandInput,
+    "git_status": GitStatusInput,
+    "git_diff": GitDiffInput,
+    "git_log": GitLogInput,
+}
+
+for tool_definition in TOOL_DEFINITIONS:
+    tool_definition["parameters"] = TOOL_INPUT_MODELS[tool_definition["name"]].model_json_schema()

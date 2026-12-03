@@ -7,7 +7,7 @@ import './CodingAgentPanel.css'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-type TaskStatus = 'queued' | 'planning' | 'executing' | 'awaiting_approval' | 'applying' | 'completed' | 'failed' | 'cancelled' | 'rolled_back'
+type TaskStatus = 'queued' | 'planning' | 'planned' | 'executing' | 'awaiting_approval' | 'applying' | 'completed' | 'failed' | 'cancelled' | 'rolled_back'
 
 type PlanStep = { id: number; description: string; status: 'pending' | 'in_progress' | 'completed' | 'failed' }
 
@@ -106,7 +106,7 @@ function statusColor(status: TaskStatus): string {
     case 'completed': return 'var(--accent-mint)'
     case 'failed': return 'var(--accent-red, #f87171)'
     case 'awaiting_approval': return 'var(--accent-gold, #fbbf24)'
-    case 'executing': case 'planning': return 'var(--accent-cyan)'
+    case 'executing': case 'planning': case 'planned': return 'var(--accent-cyan)'
     case 'cancelled': case 'rolled_back': return 'var(--fg-muted)'
     default: return 'var(--fg-secondary)'
   }
@@ -310,6 +310,13 @@ export default function CodingAgentPanel({
       event => {
         const eventType = event.type || (event as any).event_type || 'status'
         setLiveEvents(events => [...events, { type: eventType, data: event }])
+        if (eventType === 'error') {
+          const category = event.category ? `[${event.category}] ` : ''
+          const operation = event.operation ? ` · ${event.operation}` : ''
+          const retry = event.retry_count ? ` (retry ${event.retry_count})` : ''
+          const provider = event.provider ? ` · ${event.provider}${event.model ? `/${event.model}` : ''}` : ''
+          setError(`${category}${event.message || event.details || 'Coding agent operation failed.'}${operation}${retry}${provider}`)
+        }
         if (eventType === 'provider' && event.provider) {
           setTaskProvider(`${event.provider}${event.model ? ` · ${event.model}` : ''}`)
         }
@@ -372,7 +379,7 @@ export default function CodingAgentPanel({
       const planned = await apiAtBaseUrl<CodingTask>(apiBase, `/api/coding-tasks/${created.id}/plan`, {
         method: 'POST',
         body: JSON.stringify({ mode: providerMode, ...providerSelection, workspace_summary: workspaceSummary }),
-      })
+      }, 300000)
       setCurrentTask(planned)
       setLiveEvents(e => [...e, { type: 'status', data: { message: `Plan ready · ${planned.plan.length} steps` } }])
 

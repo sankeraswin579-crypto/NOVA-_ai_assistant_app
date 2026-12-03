@@ -132,6 +132,16 @@ class NoteOut(BaseModel):
     updated_at: datetime
     model_config = {"from_attributes": True}
 
+class UserMemoryIn(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+
+class UserMemoryOut(BaseModel):
+    id: int
+    content: str
+    created_at: datetime
+    updated_at: datetime
+    model_config = {"from_attributes": True}
+
 class DocumentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     content: str = Field(min_length=1, max_length=500000)

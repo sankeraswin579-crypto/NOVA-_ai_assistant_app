@@ -80,6 +80,7 @@ declare global {
     novaDesktop?: {
       platform: string
       desktop: boolean
+      localApiBaseUrl: string
       getApiUrl: () => Promise<string>
       setApiUrl: (url: string) => Promise<string>
       discoverOllamaModels: () => Promise<{

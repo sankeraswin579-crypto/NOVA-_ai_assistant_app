@@ -1,3 +1,5 @@
+import ast
+from difflib import get_close_matches
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +31,7 @@ from .tool_schemas import (
     ReadFileInput,
     RunCommandInput,
     SearchFilesInput,
+    TOOL_INPUT_MODELS,
     ToolResult,
 )
 
@@ -87,21 +90,21 @@ class ToolRegistry:
     def execute(self, tool_name: str, parameters: dict[str, Any]) -> ToolResult:
         """Validate and execute a tool call within workspace boundaries."""
         dispatch = {
-            "read_file": self._execute_read_file,
-            "create_file": self._execute_create_file,
-            "edit_file": self._execute_edit_file,
-            "patch_file": self._execute_patch_file,
-            "delete_file": self._execute_delete_file,
-            "search_files": self._execute_search_files,
-            "list_directory": self._execute_list_directory,
-            "run_command": self._execute_run_command,
-            "git_status": self._execute_git_status,
-            "git_diff": self._execute_git_diff,
-            "git_log": self._execute_git_log,
+            "read_file": (self._execute_read_file, TOOL_INPUT_MODELS["read_file"]),
+            "create_file": (self._execute_create_file, TOOL_INPUT_MODELS["create_file"]),
+            "edit_file": (self._execute_edit_file, TOOL_INPUT_MODELS["edit_file"]),
+            "patch_file": (self._execute_patch_file, TOOL_INPUT_MODELS["patch_file"]),
+            "delete_file": (self._execute_delete_file, TOOL_INPUT_MODELS["delete_file"]),
+            "search_files": (self._execute_search_files, TOOL_INPUT_MODELS["search_files"]),
+            "list_directory": (self._execute_list_directory, TOOL_INPUT_MODELS["list_directory"]),
+            "run_command": (self._execute_run_command, TOOL_INPUT_MODELS["run_command"]),
+            "git_status": (self._execute_git_status, TOOL_INPUT_MODELS["git_status"]),
+            "git_diff": (self._execute_git_diff, TOOL_INPUT_MODELS["git_diff"]),
+            "git_log": (self._execute_git_log, TOOL_INPUT_MODELS["git_log"]),
         }
 
-        handler = dispatch.get(tool_name)
-        if not handler:
+        entry = dispatch.get(tool_name)
+        if not entry:
             return ToolResult(
                 tool=tool_name,
                 status="error",
@@ -109,8 +112,10 @@ class ToolRegistry:
                 error=f"Unknown tool '{tool_name}'. Available tools: {list(dispatch.keys())}",
             )
 
+        handler, schema = entry
         try:
-            return handler(parameters)
+            validated = schema.model_validate(parameters)
+            return handler(validated.model_dump(exclude_none=True))
         except ValidationError as err:
             return ToolResult(
                 tool=tool_name,
@@ -126,6 +131,15 @@ class ToolRegistry:
                 error=str(err),
             )
 
+    @staticmethod
+    def _validate_source(path: str, content: str) -> str | None:
+        if Path(path).suffix.lower() == ".py":
+            try:
+                ast.parse(content, filename=path)
+            except SyntaxError as error:
+                return f"Generated Python is invalid at line {error.lineno}: {error.msg}."
+        return None
+
     def _normalize_rel(self, rel_path: str) -> str:
         return rel_path.replace("\\", "/").strip().lstrip("./")
 
@@ -139,7 +153,14 @@ class ToolRegistry:
             with open(target, "r", encoding="utf-8", errors="replace") as f:
                 disk_content = f.read()
         elif not allow_missing and norm not in self.proposals_overlay:
-            raise FileNotFoundError(f"File '{norm}' does not exist in workspace.")
+            parent = target.parent
+            nearby = []
+            if parent.is_dir():
+                nearby = get_close_matches(target.name, [item.name for item in parent.iterdir()], n=3, cutoff=0.45)
+            suggestion = f" Similar path: '{parent.joinpath(nearby[0]).relative_to(Path(self.workspace_root).resolve()).as_posix()}'." if nearby else ""
+            raise FileNotFoundError(
+                f"File '{norm}' does not exist in workspace.{suggestion} Use list_directory or search_files to locate the correct path."
+            )
 
         staged = self.proposals_overlay.get(norm)
         if staged and not staged.get("_applied_in_loop"):
@@ -152,6 +173,9 @@ class ToolRegistry:
     def _execute_read_file(self, params: dict[str, Any]) -> ToolResult:
         validated = ReadFileInput.model_validate(params)
         norm = self._normalize_rel(validated.path)
+        disk_path = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
+        if disk_path.exists() and not disk_path.is_file():
+            raise WorkspaceSecurityError(f"Path '{norm}' is not a regular file.")
         staged = self.proposals_overlay.get(norm)
         if staged is not None and not staged.get("_applied_in_loop"):
             # Validate boundary even when reading from overlay
@@ -205,8 +229,12 @@ class ToolRegistry:
         target = resolve_safe_workspace_path(self.workspace_root, norm, allow_create=True)
 
         exists_on_disk = target.exists()
+        if exists_on_disk and not target.is_file():
+            return ToolResult(tool="create_file", status="error", output=None,
+                              error=f"Path '{norm}' exists and is not a regular file.", affected_paths=[norm])
         staged = self.proposals_overlay.get(norm)
-        if (exists_on_disk or (staged and staged.get("action") != "delete")) and not validated.overwrite:
+        staged_create = staged is not None and staged.get("action") == "create" and not exists_on_disk
+        if (exists_on_disk or (staged and staged.get("action") != "delete" and not staged_create)) and not validated.overwrite:
             return ToolResult(
                 tool="create_file",
                 status="error",
@@ -224,6 +252,10 @@ class ToolRegistry:
                 error="Proposed content contains sensitive credentials, keys or tokens.",
                 affected_paths=[norm],
             )
+
+        syntax_error = self._validate_source(norm, sanitized)
+        if syntax_error:
+            return ToolResult(tool="create_file", status="error", output=None, error=syntax_error, affected_paths=[norm])
 
         orig_content = ""
         orig_hash = ""
@@ -292,6 +324,10 @@ class ToolRegistry:
                 error="Proposed content contains sensitive credentials, keys or tokens.",
                 affected_paths=[norm],
             )
+
+        syntax_error = self._validate_source(norm, sanitized)
+        if syntax_error:
+            return ToolResult(tool="edit_file", status="error", output=None, error=syntax_error, affected_paths=[norm])
 
         action = "edit" if exists_on_disk else "create"
         diff = compute_unified_diff(disk_original, sanitized, norm)
@@ -367,6 +403,10 @@ class ToolRegistry:
                 error="Proposed patch contains sensitive credentials, keys or tokens.",
                 affected_paths=[norm],
             )
+
+        syntax_error = self._validate_source(norm, sanitized)
+        if syntax_error:
+            return ToolResult(tool="patch_file", status="error", output=None, error=syntax_error, affected_paths=[norm])
 
         action = "edit" if exists_on_disk else "create"
         diff = compute_unified_diff(disk_original, sanitized, norm)

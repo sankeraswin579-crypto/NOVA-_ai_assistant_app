@@ -9,6 +9,12 @@ const projectAccess = require('./project-access.cjs')
 const { assertProjectId, assertTrustedRenderer } = require('./electron-security.cjs')
 const { supportsLocalProviderDiscovery, waitForBackendReady } = require('./backend-startup.cjs')
 
+// Permit isolated development smoke tests without changing a user's normal profile.
+// Production launches do not set this variable and keep Electron's standard data path.
+if (process.env.NOVA_USER_DATA_DIR) {
+  app.setPath('userData', path.resolve(process.env.NOVA_USER_DATA_DIR))
+}
+
 let mainWindow
 let backendProcess
 let backendStartPromise
@@ -16,7 +22,10 @@ let selectedProjectRoot
 let selectedProjectId
 const activeAgentCommands = new Map()
 const isDev = !app.isPackaged
-const apiPort = 8765
+const apiPort = process.env.NOVA_API_PORT ? Number.parseInt(process.env.NOVA_API_PORT, 10) : 8765
+if (!Number.isInteger(apiPort) || apiPort < 1024 || apiPort > 65535) {
+  throw new Error('NOVA_API_PORT must be a valid TCP port between 1024 and 65535.')
+}
 const defaultApiUrl = `http://127.0.0.1:${apiPort}`
 let apiUrl = defaultApiUrl
 

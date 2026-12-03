@@ -73,3 +73,18 @@ test('backend settings are loaded from the private development or user-data envi
   assert.match(source, /const args = isDev/)
   assert.match(source, /stdio: \['ignore', 'ignore', 'pipe'\]/)
 })
+
+test('an explicit development user-data directory is selected before app startup', () => {
+  const source = fs.readFileSync(MAIN_PATH, 'utf8')
+  const override = source.indexOf("app.setPath('userData', path.resolve(process.env.NOVA_USER_DATA_DIR))")
+  const startup = source.indexOf('app.whenReady()')
+  assert.notEqual(override, -1, 'isolated user-data override is missing')
+  assert.ok(override < startup, 'user-data override must be applied before Electron is ready')
+})
+
+test('the local sidecar port can be isolated without changing the production default', () => {
+  const mainSource = fs.readFileSync(MAIN_PATH, 'utf8')
+  const preloadSource = fs.readFileSync(path.join(__dirname, '..', 'preload.cjs'), 'utf8')
+  assert.match(mainSource, /process\.env\.NOVA_API_PORT\s*\?\s*Number\.parseInt\(process\.env\.NOVA_API_PORT,\s*10\)\s*:\s*8765/)
+  assert.match(preloadSource, /localApiBaseUrl:\s*`http:\/\/127\.0\.0\.1:\$\{process\.env\.NOVA_API_PORT\s*\|\|\s*8765\}`/)
+})

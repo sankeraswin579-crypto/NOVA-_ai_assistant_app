@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, inspect
 from app.database import Base, LEGACY_COLUMNS, _backend_root, _get_alembic_config, ensure_schema
 from app.models import Conversation, Message, Note  # noqa: F401  (register tables on Base)
 
-HEAD_REVISION = "0004_restore_omitted_legacy_tables"
+HEAD_REVISION = "0005_user_memories"
 
 
 def _tables(database_path):
@@ -90,7 +90,7 @@ def test_creates_the_full_schema_on_an_empty_database(tmp_path):
     assert {
         "conversations", "messages", "notes", "documents",
         "document_chunks", "agent_runs", "project_memory",
-        "coding_tasks", "coding_task_events", "checkpoints", "alembic_version",
+        "coding_tasks", "coding_task_events", "checkpoints", "user_memories", "alembic_version",
     } <= _tables(database_path)
     assert _revision(database_path) == HEAD_REVISION
 
@@ -187,6 +187,7 @@ def test_downgrade_drops_project_memory_and_keeps_base_tables(tmp_path):
     tables = _tables(database_path)
     assert "project_memory" not in tables
     assert "coding_tasks" not in tables
+    assert "user_memories" not in tables
     assert {"conversations", "messages", "notes", "documents", "document_chunks", "agent_runs"} <= tables
 
 

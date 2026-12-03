@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import asyncio
 import json
 import logging
 import secrets
@@ -17,6 +18,7 @@ from app.workspace.checkpoint_manager import (
     prepare_checkpoint_manifest,
     rollback_checkpoint_manifest,
 )
+from app.workspace.file_operations import list_workspace_directory
 from app.workspace.diff_engine import content_hash
 from app.workspace.file_operations import resolve_safe_workspace_path, sanitize_text_content
 from .execution_loop import ExecutionLoop
@@ -162,6 +164,21 @@ class CodingAgentOrchestrator:
         sections = []
         if provided_summary.strip():
             sections.append(provided_summary.strip())
+        try:
+            inventory = list_workspace_directory(task.workspace_path, depth=4, max_entries=250)
+            files = [
+                entry["path"] for entry in inventory.get("entries", [])
+                if entry.get("type") == "file"
+            ]
+            if files:
+                sections.append(
+                    "Repository file inventory (relative paths; inspect files before editing):\n"
+                    + "\n".join(f"- {path}" for path in files[:200])
+                )
+        except (OSError, ValueError):
+            # Workspace creation validates the root. Keep planning possible if an
+            # individual file cannot be indexed, while tool calls remain sandboxed.
+            pass
         if task.project_name:
             try:
                 memory = get_memory(self.db, task.project_name)
@@ -189,17 +206,24 @@ class CodingAgentOrchestrator:
         self.db.commit()
 
         resolved_summary = self._resolve_workspace_summary(task, workspace_summary)
-        plan = await generate_initial_plan(
-            task.task,
-            task.project_name,
-            workspace_summary=resolved_summary,
-            mode=mode,
-            provider=provider,
-            model=model,
-        )
+        try:
+            plan = await generate_initial_plan(
+                task.task,
+                task.project_name,
+                workspace_summary=resolved_summary,
+                mode=mode,
+                provider=provider,
+                model=model,
+            )
+        except Exception as error:
+            task.status = "failed"
+            task.error_message = str(error)
+            task.updated_at = _utcnow_naive()
+            self.db.commit()
+            raise
 
         task.plan = json.dumps(plan)
-        task.status = "executing"
+        task.status = "planned"
         self._record_event(task.id, 0, "orchestrator", "plan", f"Plan formulated with {len(plan)} steps.")
         self.db.commit()
         self.db.refresh(task)
@@ -285,6 +309,13 @@ class CodingAgentOrchestrator:
         task = self.db.query(CodingTask).filter(CodingTask.id == task_id).first()
         if not task:
             raise ValueError(f"Coding task {task_id} not found.")
+        if task.status not in ("planned", "executing"):
+            raise ValueError(f"Coding task cannot run while status is '{task.status}'.")
+
+        task.status = "executing"
+        task.error_message = None
+        task.updated_at = _utcnow_naive()
+        self.db.commit()
 
         _CANCELLED_TASK_IDS.discard(task_id)
 
@@ -306,6 +337,8 @@ class CodingAgentOrchestrator:
         context.pending_approval = execution_state.get("pending_approval")
         context.provider = execution_state.get("provider")
         context.model = execution_state.get("model")
+        saved_failures = execution_state.get("failed_call_counts", {})
+        context.failed_call_counts = saved_failures if isinstance(saved_failures, dict) else {}
 
         registry = ToolRegistry(task.workspace_path, proposals_overlay=context.proposals)
         active_checkpoint: dict[str, Any] = {
@@ -325,7 +358,9 @@ class CodingAgentOrchestrator:
 
         def event_handler(event_data: dict[str, Any]):
             event_type = event_data.get("event_type") or event_data.get("type") or "observation"
-            message = event_data.get("thought") or event_data.get("message") or f"Executed {event_data.get('tool')}"
+            message = (event_data.get("thought") or event_data.get("message")
+                       or (f"{event_data.get('tool')} failed: {event_data.get('error')}" if event_data.get("error")
+                           else f"Executed {event_data.get('tool')}"))
             self._record_event(
                 task_id=task.id,
                 iteration=event_data.get("iteration", 0),
@@ -334,7 +369,8 @@ class CodingAgentOrchestrator:
                 message=message,
                 tool_name=event_data.get("tool"),
                 tool_input=json.dumps(event_data.get("parameters")) if event_data.get("parameters") else None,
-                tool_output=str(event_data.get("output")) if event_data.get("output") else None,
+                tool_output=json.dumps({"output": event_data.get("output"), "error": event_data.get("error")}, ensure_ascii=False)
+                if event_data.get("output") is not None or event_data.get("error") else None,
             )
             self.db.commit()
             if on_event:
@@ -356,9 +392,28 @@ class CodingAgentOrchestrator:
             should_cancel=should_cancel,
         )
 
-        should_continue = True
-        while should_continue:
-            should_continue = await loop.step()
+        try:
+            should_continue = True
+            while should_continue:
+                should_continue = await loop.step()
+        except asyncio.CancelledError:
+            context.status = "cancelled"
+            context.summary = "Task cancelled while execution was in progress."
+            task.status = context.status
+            task.plan = json.dumps(context.plan)
+            task.proposals = json.dumps(context.proposals)
+            task.execution_state = json.dumps(context.serialize_state())
+            task.proposal_set_id = context.proposal_set_id
+            task.summary = context.summary
+            task.error_message = None
+            task.updated_at = _utcnow_naive()
+            self.db.commit()
+            raise
+        except Exception as error:
+            logger.exception("Coding task execution failed (task_id=%s)", task_id)
+            context.status = "failed"
+            context.error_message = str(error)
+            self._record_event(task.id, context.iteration, "developer", "error", str(error)[:500])
 
         task.status = context.status
         task.plan = json.dumps(context.plan)

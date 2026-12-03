@@ -29,6 +29,7 @@ class TaskContext:
         self.model: str | None = None
         self.summary: str = ""
         self.error_message: str | None = None
+        self.failed_call_counts: dict[str, int] = {}
 
     @property
     def proposal_set_id(self) -> str:
@@ -87,4 +88,5 @@ class TaskContext:
             "proposal_set_id": self.proposal_set_id,
             "summary": self.summary,
             "error_message": self.error_message,
+            "failed_call_counts": self.failed_call_counts,
         }
