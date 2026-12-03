@@ -93,7 +93,7 @@ describe('chat provider routing', () => {
     expect(route.backend).toBe('cloud')
     expect(route.provider).toBe('gemini')
     expect(route.mode).toBe('automatic')
-    expect(route.message).toContain('Automatic mode uses Gemini in the web app')
+    expect(route.message).toContain('Automatic mode uses Gemini through the configured Nova API')
     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).startsWith(LOCAL_API_BASE_URL))).toBe(true)
   })
 

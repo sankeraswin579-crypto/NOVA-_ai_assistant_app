@@ -1,12 +1,28 @@
 import json
+import asyncio
+
+import pytest
 
 from fastapi.testclient import TestClient
 
 from app.database import SessionLocal
 from app.main import app
 from app.models import CodingTask
+from app.workspace.diff_engine import compute_unified_diff, content_hash
 
 client = TestClient(app, client=("127.0.0.1", 8765))
+
+
+def test_fastapi_lifespan_migrates_only_the_guarded_temporary_database(monkeypatch):
+    async def start_and_stop():
+        async with app.router.lifespan_context(app):
+            pass
+
+    asyncio.run(start_and_stop())
+
+    monkeypatch.setattr("app.main.settings.database_url", "sqlite:///outside-test-directory.db")
+    with pytest.raises(AssertionError, match="outside temporary test directory"):
+        asyncio.run(start_and_stop())
 
 
 def _create_task(tmp_path, *, cloud_context_consent=False, monkeypatch):
@@ -83,6 +99,53 @@ def test_command_result_requires_current_approval_and_persists_execution_state(t
     assert state["pending_approval"] is None
     assert state["tool_history"][-1]["status"] == "success"
     assert state["tool_history"][-1]["output"]["output"] == "2 tests passed"
+
+
+def test_proposal_approval_applies_checkpoint_and_rollback_restores_file(tmp_path, monkeypatch):
+    task_data = _create_task(tmp_path, monkeypatch=monkeypatch)
+    target = tmp_path / "calc.py"
+    original = "def add(a, b):\n    return a - b\n"
+    proposed = "def add(a, b):\n    return a + b\n"
+    target.write_text(original, encoding="utf-8")
+    diff = compute_unified_diff(original, proposed, "calc.py")
+    proposal = {
+        "path": "calc.py",
+        "action": "edit",
+        "original_content": original,
+        "proposed_content": proposed,
+        "original_hash": content_hash(original),
+        "proposed_hash": diff["proposed_hash"],
+        "unified_diff": diff["unified_diff"],
+        "additions": diff["additions"],
+        "deletions": diff["deletions"],
+        "summary": "Fix addition",
+    }
+    with SessionLocal() as db:
+        task = db.query(CodingTask).filter(CodingTask.id == task_data["id"]).one()
+        task.status = "awaiting_approval"
+        task.proposals = json.dumps({"calc.py": proposal})
+        task.proposal_set_id = "temporary-approval-test"
+        db.commit()
+
+    proposal_response = client.get(f"/api/coding-tasks/{task_data['id']}")
+    assert proposal_response.status_code == 200
+    approved_paths = [item["path"] for item in proposal_response.json()["proposals"]]
+    approval = client.post(
+        f"/api/coding-tasks/{task_data['id']}/approve",
+        json={"approved_paths": approved_paths},
+    )
+    assert approval.status_code == 200, approval.text
+    checkpoint_id = approval.json()["checkpoint_id"]
+    assert approval.json()["applied_files"] == ["calc.py"]
+    assert target.read_text(encoding="utf-8") == proposed
+
+    rollback = client.post(
+        f"/api/coding-tasks/{task_data['id']}/rollback",
+        json={"checkpoint_id": checkpoint_id},
+    )
+    assert rollback.status_code == 200, rollback.text
+    assert rollback.json()["rolled_back"] is True
+    assert target.read_text(encoding="utf-8") == original
 
 
 def test_coding_task_sse_preserves_progress_and_provider_error(tmp_path, monkeypatch):

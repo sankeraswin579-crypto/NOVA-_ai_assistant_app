@@ -10,9 +10,9 @@ for migration_file in (spec_root / 'migrations').rglob('*'):
     if migration_file.is_file() and '__pycache__' not in migration_file.parts and migration_file.suffix != '.pyc':
         datas.append((
             str(migration_file),
-            str(migration_file.relative_to(spec_root).parent),
+            str(Path('backend') / migration_file.relative_to(spec_root).parent),
         ))
-datas.append((str(spec_root / 'alembic.ini'), '.'))
+datas.append((str(spec_root / 'alembic.ini'), 'backend'))
 tmp_ret = collect_all('fastapi')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pydantic_settings')

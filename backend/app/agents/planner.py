@@ -29,34 +29,35 @@ async def generate_initial_plan(
         "Generate the step-by-step implementation plan."
     )
 
+    # Provider errors must reach the UI. Silently turning a Gemini quota error or
+    # missing Ollama model into a plausible-looking plan hides a failed run.
+    result = await engine.generate(
+        [
+            {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        mode=mode,
+        provider=provider,
+        model=model,
+        allow_local_fallback=mode == "automatic",
+    )
+
+    text = result.text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+        text = text.strip()
     try:
-        result = await engine.generate(
-            [
-                {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            mode=mode,
-            provider=provider,
-            model=model,
-        )
-
-        text = result.text.strip()
-        # Clean potential markdown fences
-        if text.startswith("```"):
-            lines = text.splitlines()
-            text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-            text = text.strip()
-
         parsed = json.loads(text)
-        if isinstance(parsed, list) and all(isinstance(item, dict) and "description" in item for item in parsed):
-            for i, step in enumerate(parsed):
-                step["id"] = i + 1
-                step["status"] = "pending"
-            return parsed
-    except Exception:
-        pass
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, list) and all(isinstance(item, dict) and "description" in item for item in parsed):
+        for i, step in enumerate(parsed):
+            step["id"] = i + 1
+            step["status"] = "pending"
+        return parsed
 
-    # Deterministic fallback plan if LLM is unavailable or unparseable
+    # Keep a deterministic plan for models that answer in prose or malformed JSON.
     return [
         {"id": 1, "description": "Explore project files and directory structure", "status": "pending"},
         {"id": 2, "description": "Inspect existing implementations and related modules", "status": "pending"},

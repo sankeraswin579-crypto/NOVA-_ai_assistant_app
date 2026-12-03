@@ -32,6 +32,20 @@ SessionLocal = sessionmaker(
 
 Base = declarative_base()
 
+def _backend_root() -> Path:
+    """Resolve migration resources in both source and PyInstaller one-folder builds."""
+    if getattr(sys, "frozen", False):
+        internal_root = Path(sys._MEIPASS)
+        bundled_root = internal_root / "backend"
+        if (bundled_root / "migrations").is_dir():
+            return bundled_root
+        if (internal_root / "migrations").is_dir():
+            return internal_root
+    return Path(__file__).resolve().parent.parent
+
+
+import sys
+
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -152,17 +166,26 @@ def _validate_legacy_schema(inspector) -> None:
 
     actual_tables = set(inspector.get_table_names())
     optional_present = actual_tables & set(LEGACY_OPTIONAL_COLUMNS)
-    expected_tables = set(LEGACY_COLUMNS) | optional_present
+    base_tables = actual_tables - optional_present
+    core_legacy_tables = {"conversations", "messages", "notes", "documents"}
 
-    if actual_tables != expected_tables:
+    # Earlier Nova Desktop builds only persisted chats, notes, and documents.
+    # They predate agent_runs and document_chunks, which are created by a later
+    # migration. Accept only this exact subset; all present tables still undergo
+    # the same strict column, index, primary key, nullability, and FK checks.
+    allowed_base_table_sets = (set(LEGACY_COLUMNS), core_legacy_tables)
+    if not any(base_tables == tables for tables in allowed_base_table_sets):
+        expected_sets = [sorted(tables | optional_present) for tables in allowed_base_table_sets]
         raise RuntimeError(
             "Refusing to stamp database: unexpected tables. "
-            f"Expected {sorted(expected_tables)}, "
+            f"Expected one of {expected_sets}, "
             f"found {sorted(actual_tables)}."
         )
 
-    expected_columns_by_table = dict(LEGACY_COLUMNS)
-    expected_indexes_by_table = dict(LEGACY_INDEXES)
+    expected_tables = base_tables | optional_present
+
+    expected_columns_by_table = {table: LEGACY_COLUMNS[table] for table in base_tables}
+    expected_indexes_by_table = {table: LEGACY_INDEXES[table] for table in base_tables}
     for table in optional_present:
         expected_columns_by_table[table] = LEGACY_OPTIONAL_COLUMNS[table]
         expected_indexes_by_table[table] = LEGACY_OPTIONAL_INDEXES[table]
@@ -231,7 +254,11 @@ def _validate_legacy_schema(inspector) -> None:
                 )
             )
 
-    if actual_foreign_keys != LEGACY_FOREIGN_KEYS:
+    expected_foreign_keys = {
+        foreign_key for foreign_key in LEGACY_FOREIGN_KEYS
+        if foreign_key[0] in expected_tables
+    }
+    if actual_foreign_keys != expected_foreign_keys:
         raise RuntimeError(
             "Refusing to stamp database: foreign-key "
             "definitions do not match the known NOVA schema."
@@ -243,14 +270,13 @@ def _validate_legacy_schema(inspector) -> None:
 # --------------------------------------------------
 
 def _get_alembic_config(database_url: str) -> Config:
-
-    config = Config(
-        str(BACKEND_ROOT / "alembic.ini")
-    )
+    bundled_root = _backend_root()
+    ini_path = bundled_root / "alembic.ini"
+    config = Config(str(ini_path)) if ini_path.exists() else Config()
 
     config.set_main_option(
         "script_location",
-        str(BACKEND_ROOT / "migrations"),
+        str(bundled_root / "migrations"),
     )
 
     config.set_main_option(

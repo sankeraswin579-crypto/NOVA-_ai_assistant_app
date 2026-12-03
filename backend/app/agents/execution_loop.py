@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.ai_engine import engine
 from .task_context import TaskContext
 from .tool_registry import ToolRegistry
-from .tool_schemas import TOOL_DEFINITIONS, ToolCall
+from .tool_schemas import TOOL_DEFINITIONS, ToolCall, ToolResult
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ RULES:
 2. Always read or search files before editing them. Never guess existing implementations.
 3. Prefer 'patch_file' for targeted edits to existing files (provide exact matching lines in 'search' and 'replace'). Use 'edit_file' only when rewriting most of a file, and 'create_file' for new files.
 4. All code must be complete and production-ready: never leave placeholders like '// TODO' or '...rest of code...'.
-5. After making code changes, run relevant checks via 'run_command' (e.g. pytest, npm test, npm run build, npx tsc, python -m ruff) or inspect 'git_diff' to verify your work. If a test or build fails, inspect the error output, fix the root cause, and re-run to confirm it passes.
+5. After making code changes, verify them with 'git_diff' and, when useful, request only an exact allow-listed command: pytest, python -m pytest/unittest/py_compile/mypy/ruff/flake8, npm test, npm install, npm run dev/test/build/lint/typecheck, npx tsc/vitest/jest, node --test, cargo test/check, go test ./..., or git status/diff/log/show/branch/commit. Never invent a different command prefix. Command timeouts must be 5–180 seconds. Commands always pause for native desktop approval.
 6. Return ONLY valid JSON matching this exact schema:
 {{
   "thought": "Your reasoning about what the previous output showed and what to do next.",
@@ -140,6 +140,7 @@ class ExecutionLoop:
                 mode=self.mode,
                 provider=self.provider,
                 model=self.model,
+                allow_local_fallback=self.mode == "automatic",
                 on_status=lambda message: self._emit("status", {"message": message}),
                 response_format="json",
             ))
@@ -232,8 +233,6 @@ class ExecutionLoop:
             self.context.error_message = "Model returned both a tool action and is_complete=true; refusing to treat the incomplete task as successful."
             self._emit("error", {"message": self.context.error_message})
             return False
-        self._invalid_action_failures = 0
-
         if is_complete or not action:
             for step in self.context.plan:
                 if step.get("status") in ("pending", "in_progress"):
@@ -274,13 +273,28 @@ class ExecutionLoop:
         tool_name = validated_call.tool
         parameters = validated_call.parameters
 
+        previous = self.context.tool_history[-1] if self.context.tool_history else None
+        if previous and previous.get("tool") == tool_name and json.dumps(
+            previous.get("parameters", {}), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ) == json.dumps(parameters, ensure_ascii=False, sort_keys=True, separators=(",", ":")):
+            tool_result = ToolResult(
+                tool=tool_name,
+                status="error",
+                output=None,
+                error="Repeated the identical tool call without using its previous result. Choose a different action based on the last observation.",
+            )
+        else:
+            tool_result = self.registry.execute(tool_name, parameters)
+
         self._emit("tool_call", {
             "tool": tool_name,
             "parameters": parameters,
         })
-
-        tool_result = self.registry.execute(tool_name, parameters)
         self.context.record_tool_execution(tool_name, parameters, tool_result)
+        if tool_result.status == "error":
+            self._invalid_action_failures += 1
+        else:
+            self._invalid_action_failures = 0
         if tool_result.status == "approval_required":
             approval_id = secrets.token_urlsafe(24)
             self.context.pending_approval = {
@@ -321,6 +335,12 @@ class ExecutionLoop:
             "error": tool_result.error,
             "affected_paths": tool_result.affected_paths,
         })
+
+        if self._invalid_action_failures >= 3:
+            self.context.status = "failed"
+            self.context.error_message = "The model repeated invalid or unsuccessful tool calls three times. Review the latest tool error and retry with a corrected action."
+            self._emit("error", {"message": self.context.error_message})
+            return False
 
         self._advance_plan(
             completed_step_id=completed_step_id,

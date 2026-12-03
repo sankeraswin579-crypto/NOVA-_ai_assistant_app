@@ -1,7 +1,7 @@
 {
   "name": "nova-ai-desktop",
-  "version": "1.1.0",
-  "description": "Nova AI local-first desktop workspace",
+  "version": "1.3.0",
+  "description": "Nova AI 1.3 — Your Personal AI Coding Agent",
   "main": "main.cjs",
   "author": "Nova AI",
   "license": "MIT",
@@ -16,20 +16,49 @@
   },
   "build": {
     "appId": "com.novaai.desktop",
-    "productName": "Nova AI Desktop",
-    "directories": { "output": "release" },
-    "files": ["main.cjs", "preload.cjs", "project-access.cjs", "electron-security.cjs", "backend-startup.cjs", "package.json"],
+    "productName": "Nova AI 1.3",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "project-access.cjs",
+      "electron-security.cjs",
+      "backend-startup.cjs",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "../frontend/dist", "to": "frontend" },
-      { "from": "../backend/dist/nova-api", "to": "backend/nova-api" }
+      {
+        "from": "../frontend/dist",
+        "to": "frontend"
+      },
+      {
+        "from": "../backend/dist/nova-api/nova-api.exe",
+        "to": "backend/nova-api/nova-api.exe"
+      },
+      {
+        "from": "../backend/dist/nova-api/_internal",
+        "to": "backend/nova-api/_internal",
+        "filter": [
+          "**/*"
+        ]
+      }
     ],
     "win": {
-      "target": ["nsis"],
-      "artifactName": "Nova-AI-Desktop-Setup-${version}.${ext}",
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "Nova-AI-1.3-Setup-${version}.${ext}",
       "signAndEditExecutable": true,
       "verifyUpdateCodeSignature": true
     },
     "forceCodeSigning": true,
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
   }
 }

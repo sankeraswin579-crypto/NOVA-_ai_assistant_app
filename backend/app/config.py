@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     ollama_num_predict: int = Field(default=4096, validation_alias="OLLAMA_NUM_PREDICT")
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.8-flash", validation_alias="GEMINI_MODEL")
+    gemini_thinking_level: Literal["LOW", "MEDIUM", "HIGH"] = Field(
+        default="MEDIUM", validation_alias="GEMINI_THINKING_LEVEL",
+    )
     openai_api_key: str = Field(default="", validation_alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", validation_alias="OPENAI_MODEL")
     openai_base_url: str = Field(default="https://api.openai.com/v1", validation_alias="OPENAI_BASE_URL")

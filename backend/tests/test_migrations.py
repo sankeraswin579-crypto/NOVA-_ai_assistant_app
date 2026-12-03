@@ -4,10 +4,10 @@ import pytest
 from alembic import command
 from sqlalchemy import create_engine, inspect
 
-from app.database import Base, LEGACY_COLUMNS, _get_alembic_config, ensure_schema
+from app.database import Base, LEGACY_COLUMNS, _backend_root, _get_alembic_config, ensure_schema
 from app.models import Conversation, Message, Note  # noqa: F401  (register tables on Base)
 
-HEAD_REVISION = "0003_coding_execution_state"
+HEAD_REVISION = "0004_restore_omitted_legacy_tables"
 
 
 def _tables(database_path):
@@ -53,6 +53,33 @@ def _create_legacy_database(url, include_project_memory):
                 "values (1, 'kept-project', 'Kept project', 'brief', 'conventions', '[]', '[]', '{}', 3, "
                 "'2026-01-01 00:00:00', '2026-01-01 00:00:00')"
             )
+    legacy_engine.dispose()
+
+
+def _create_early_desktop_database(url):
+    """Build the earlier desktop schema that predates agent_runs and document_chunks."""
+    legacy_engine = create_engine(url)
+    tables = [
+        table for name, table in Base.metadata.tables.items()
+        if name in {"conversations", "messages", "notes", "documents"}
+    ]
+    Base.metadata.create_all(bind=legacy_engine, tables=tables)
+    with legacy_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "insert into notes (id, title, content, created_at, updated_at) "
+            "values (1, 'Local note', 'keep local data', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "insert into conversations (id, title, created_at) values (1, 'Local chat', '2026-01-01 00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "insert into messages (id, conversation_id, role, content, created_at) "
+            "values (1, 1, 'user', 'keep this message', '2026-01-01 00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "insert into documents (id, filename, content, created_at) "
+            "values (1, 'local.txt', 'keep this document', '2026-01-01 00:00:00')"
+        )
     legacy_engine.dispose()
 
 
@@ -118,6 +145,29 @@ def test_upgrades_a_phase1_database_that_already_has_project_memory(tmp_path):
         connection.close()
 
 
+def test_upgrades_early_desktop_database_and_preserves_all_user_data(tmp_path):
+    database_path = tmp_path / "early-desktop.db"
+    legacy_url = f"sqlite:///{database_path}"
+    _create_early_desktop_database(legacy_url)
+
+    ensure_schema(legacy_url)
+
+    assert _revision(database_path) == HEAD_REVISION
+    assert {"agent_runs", "document_chunks", "coding_tasks", "project_memory"} <= _tables(database_path)
+    connection = sqlite3.connect(database_path)
+    try:
+        assert connection.execute("select title, content from notes").fetchone() == (
+            "Local note", "keep local data",
+        )
+        assert connection.execute("select title from conversations").fetchone()[0] == "Local chat"
+        assert connection.execute("select content from messages").fetchone()[0] == "keep this message"
+        assert connection.execute("select filename, content from documents").fetchone() == (
+            "local.txt", "keep this document",
+        )
+    finally:
+        connection.close()
+
+
 def test_ensure_schema_is_idempotent(tmp_path):
     database_path = tmp_path / "repeat.db"
     url = f"sqlite:///{database_path}"
@@ -155,3 +205,17 @@ def test_refuses_an_unknown_database_without_modifying_it(tmp_path):
 
     assert "alembic_version" not in _tables(database_path)
     assert "mystery" in _tables(database_path)
+
+
+def test_frozen_backend_resolves_bundled_alembic_resources(monkeypatch, tmp_path):
+    import sys
+
+    bundled_backend = tmp_path / "backend"
+    (bundled_backend / "migrations").mkdir(parents=True)
+    (bundled_backend / "alembic.ini").write_text("[alembic]\nscript_location = migrations\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+
+    assert _backend_root() == bundled_backend
+    config = _get_alembic_config(f"sqlite:///{(tmp_path / 'frozen.db').as_posix()}")
+    assert config.get_main_option('script_location') == str(bundled_backend / 'migrations')

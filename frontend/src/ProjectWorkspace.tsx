@@ -432,6 +432,31 @@ export default function ProjectWorkspace({
     }
   }
 
+  async function renameActiveFile() {
+    if (!window.novaDesktop?.renameProjectFile || !project || !activePath) return
+    if (isEditingFile && activeFile && editorText !== activeFile.content) {
+      setError('Save or discard the current edits before renaming this file.')
+      return
+    }
+    const currentName = activePath.split('/').pop() || activePath
+    const newName = window.prompt('New file name (same project folder)', currentName)?.trim()
+    if (!newName || newName === currentName) return
+    setEditorBusy(true)
+    setError('')
+    try {
+      const result = await window.novaDesktop.renameProjectFile(project.id, activePath, newName)
+      if (result.renamed && result.path) {
+        setEditorNotice(`Renamed with backup: ${result.previousPath} → ${result.path}`)
+        await onRefresh()
+        await openFile(result.path)
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not rename file')
+    } finally {
+      setEditorBusy(false)
+    }
+  }
+
   async function refreshGit(targetPath?: string) {
     if (!window.novaDesktop?.gitStatus || !project) return
     setGitBusy(true)
@@ -1134,6 +1159,11 @@ export default function ProjectWorkspace({
                               </button>
                             )}
                           </>
+                        )}
+                        {activePath && window.novaDesktop?.renameProjectFile && (
+                          <button className="subtle-button" style={{ padding: '3px 8px', fontSize: '11px' }} disabled={editorBusy} onClick={() => void renameActiveFile()} title="Rename file (with backup)">
+                            <Edit3 size={12} /> Rename
+                          </button>
                         )}
                         {activePath && window.novaDesktop?.deleteProjectFile && (
                           <button className="subtle-button" style={{ padding: '3px 8px', fontSize: '11px', color: '#fca5a5' }} disabled={editorBusy} onClick={() => void deleteActiveFile()} title="Delete file (with backup)">

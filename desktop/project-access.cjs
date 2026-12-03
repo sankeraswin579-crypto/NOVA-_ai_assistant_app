@@ -878,6 +878,48 @@ async function deleteProjectFile(root, backupRoot, relativePath, approved) {
   return { deleted: true, path: safePath.split(path.sep).join('/'), backupPath }
 }
 
+async function renameProjectFile(root, backupRoot, relativePath, newName, approved) {
+  if (approved !== true) throw new Error('Renaming a project file requires explicit approval.')
+  if (typeof newName !== 'string' || !newName.trim() || /[\\/:]/.test(newName) || newName === '.' || newName === '..') {
+    throw new Error('Enter a valid file name without a path.')
+  }
+  const source = await assertRegularProjectFile(root, relativePath, { maxSize: 20_000_000 })
+  const normalizedName = newName.trim()
+  const destinationRelative = path.posix.join(path.posix.dirname(source.relativePath.split(path.sep).join('/')), normalizedName)
+  const destinationPath = resolveProjectPath(root, destinationRelative)
+  if (path.dirname(source.absolutePath) !== path.dirname(destinationPath)) {
+    throw new Error('Renaming must keep the file in its current project folder.')
+  }
+  try {
+    await fs.promises.lstat(destinationPath)
+    throw new Error('A file with that name already exists.')
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+
+  const original = await fs.promises.readFile(source.absolutePath)
+  const backupPath = path.join(backupRoot, new Date().toISOString().replace(/[:.]/g, '-'), ...source.relativePath.split(path.sep))
+  await ensureSafeBackupDirectory(backupRoot, path.dirname(backupPath))
+  await fs.promises.copyFile(source.absolutePath, backupPath, fs.constants.COPYFILE_EXCL)
+  const backup = await fs.promises.readFile(backupPath)
+  if (!backup.equals(original)) throw new Error('File changed while its backup was being created; no rename was applied.')
+  const current = await fs.promises.readFile(source.absolutePath)
+  if (!current.equals(original)) throw new Error('File changed before it could be renamed; refresh and retry.')
+  try {
+    await fs.promises.lstat(destinationPath)
+    throw new Error('A file with that name already exists.')
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  await fs.promises.rename(source.absolutePath, destinationPath)
+  return {
+    renamed: true,
+    path: destinationRelative,
+    previousPath: source.relativePath.split(path.sep).join('/'),
+    backupPath,
+  }
+}
+
 const READONLY_TERMINAL_PREFIXES = [
   'git status',
   'git diff',
@@ -909,6 +951,8 @@ const AGENT_COMMAND_PREFIXES = [
   'python -m flake8',
   'npm test',
   'npm run test',
+  'npm install',
+  'npm run dev',
   'npm run build',
   'npm run lint',
   'npm run typecheck',
@@ -1034,6 +1078,7 @@ module.exports = {
   parseGitStatusOutput,
   readEditorFile,
   readProjectFiles,
+  renameProjectFile,
   relatedProjectPaths,
   resolveProjectPath,
   scanProject,

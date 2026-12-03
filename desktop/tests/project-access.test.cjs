@@ -109,6 +109,22 @@ test('approved changes create backups and refuse stale file contents', async () 
   })
 })
 
+test('file rename requires approval, stays in its project folder, and backs up the source', async () => {
+  await withProject(async root => {
+    const backupRoot = path.join(root, 'backups')
+    await fs.mkdir(path.join(root, 'src'))
+    await fs.writeFile(path.join(root, 'src', 'before.ts'), 'export const value = 1\n')
+    await assert.rejects(access.renameProjectFile(root, backupRoot, 'src/before.ts', 'after.ts', false), /explicit approval/)
+    await assert.rejects(access.renameProjectFile(root, backupRoot, 'src/before.ts', '../after.ts', true), /valid file name/)
+    const result = await access.renameProjectFile(root, backupRoot, 'src/before.ts', 'after.ts', true)
+    assert.equal(result.renamed, true)
+    assert.equal(result.previousPath, 'src/before.ts')
+    assert.equal(await fs.readFile(path.join(root, 'src', 'after.ts'), 'utf8'), 'export const value = 1\n')
+    assert.equal(await fs.readFile(result.backupPath, 'utf8'), 'export const value = 1\n')
+    await assert.rejects(fs.stat(path.join(root, 'src', 'before.ts')))
+  })
+})
+
 test('proposed content containing credentials cannot be applied', async () => {
   await withProject(async root => {
     const sourcePath = path.join(root, 'source.ts')
@@ -229,6 +245,9 @@ test('terminal command parser enforces allowlist, read-only classification, and 
   assert.deepEqual(rw.args, ['branch', 'feature/demo'])
   assert.throws(() => access.splitCommandArgs('git branch -D main'), /branch deletion/)
   assert.throws(() => access.splitCommandArgs('powershell -Command "Get-Date"'), /not permitted/)
+  assert.equal(access.validateAgentCommand('npm install').binary, 'npm')
+  assert.equal(access.validateAgentCommand('npm run dev').args[0], 'run')
+  assert.throws(() => access.validateAgentCommand('npm install --ignore-scripts && whoami'), /Shell chaining/)
   assert.deepEqual(
     access.validateAgentCommand('npm run build').args,
     ['run', 'build'],

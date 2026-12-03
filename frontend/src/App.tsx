@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowUp, Bot, Check, ChevronDown, Code2, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
 import {
   ApiError, api, apiAtBaseUrl, discoverOllamaModels, getApiBaseUrl, getCloudApiBaseUrl,
-  isLocalApiBaseUrl, isNovaDesktopApp, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl,
+  isNovaDesktopApp, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl,
   type OllamaModel,
 } from './api'
 import ProjectWorkspace from './ProjectWorkspace'
@@ -60,6 +60,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [apiUrl, setApiUrl] = useState('http://127.0.0.1:8765')
   const [checkingConnection, setCheckingConnection] = useState(false)
+  const [startingLocalApi, setStartingLocalApi] = useState(false)
   const [checkingAI, setCheckingAI] = useState(false)
   const [providerMode, setProviderMode] = useState<ProviderMode>(getSavedProviderMode)
   const providerGeneration = useRef(0)
@@ -102,16 +103,18 @@ export default function App() {
   async function refreshProviderStatus() {
     const desktopApp = isNovaDesktopApp()
     const [localResult, healthResult] = await Promise.allSettled([
-      desktopApp ? discoverOllamaModels(LOCAL_API_BASE_URL) : Promise.resolve(null),
+      desktopApp
+        ? window.novaDesktop?.discoverOllamaModels
+          ? window.novaDesktop.discoverOllamaModels()
+          : discoverOllamaModels(LOCAL_API_BASE_URL)
+        : Promise.resolve(null),
       getCloudApiBaseUrl().then(cloudBase =>
         apiAtBaseUrl<{ available: boolean; message: string }>(cloudBase, '/api/ai/providers/gemini/health', {}, 30000),
       ),
     ])
     if (!desktopApp) {
       setOllamaModels([])
-      setOllamaStatus(
-        'Local AI is provided by Nova Desktop. Hosted web browsers do not probe localhost; standalone services need a separately secured browser integration.',
-      )
+      setOllamaStatus('Local model discovery is available in Nova Desktop.')
     } else if (localResult.status === 'fulfilled' && localResult.value) {
       const discovery = localResult.value
       setOllamaModels(discovery.models)
@@ -132,6 +135,26 @@ export default function App() {
     } else {
       setGeminiStatus(healthResult.reason instanceof Error ? healthResult.reason.message : 'Gemini is unavailable.')
     }
+  }
+
+  async function ensureLocalApi() {
+    if (!window.novaDesktop?.ensureLocalApi) return
+    setStartingLocalApi(true)
+    try {
+      const result = await window.novaDesktop.ensureLocalApi()
+      setOllamaStatus(result.ready ? 'Local Nova API is ready; checking Ollama…' : result.message)
+      setOnline(result.ready)
+      setConnectionResult(result.message)
+      if (result.ready) {
+        await refreshOllamaModels()
+        notify('Local Nova API is ready')
+      } else notify(result.message)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not start the local Nova API.'
+      setOllamaStatus(message)
+      setConnectionResult(message)
+      notify(message)
+    } finally { setStartingLocalApi(false) }
   }
 
   useEffect(() => {
@@ -455,25 +478,53 @@ export default function App() {
     finally { setCheckingConnection(false) }
   }
 
-  async function testAIConnection() {
+  async function testProviderConnection(provider: 'ollama' | 'gemini' | 'automatic') {
     setCheckingAI(true)
     try {
-      const target = await resolveChatRoute(providerMode, ollamaModel)
-      setChatRoute(target)
-      setAiOnline(true)
-      setActiveAI(`${target.provider}:${target.model || 'default'}`)
-      setAiConnection(target.message || 'Connected.')
-      if (target.backend === 'local') setOllamaStatus(target.message || 'Connected.')
-      else setGeminiStatus('Connected.')
-      notify(`${target.provider} connection successful`)
+      const configuredBase = await getApiBaseUrl()
+      const base = provider === 'ollama' || provider === 'automatic' ? LOCAL_API_BASE_URL : configuredBase
+      const health = provider === 'automatic' ? null : await apiAtBaseUrl<{ available: boolean; message: string }>(base,
+        `/api/ai/providers/${provider}/health${provider === 'ollama' && ollamaModel ? `?model=${encodeURIComponent(ollamaModel)}` : ''}`, {}, 30000)
+      if (health && !health.available) throw new Error(health.message || `${provider} is unavailable.`)
+      const generation = window.novaDesktop?.testProviderGeneration
+        ? await window.novaDesktop.testProviderGeneration(provider, provider === 'ollama' ? ollamaModel : undefined, base,
+          provider === 'ollama' ? 'local-only' : provider === 'automatic' ? 'automatic' : 'cloud-only')
+        : await apiAtBaseUrl<{ provider: 'ollama' | 'gemini'; model: string; reply: string }>(base, '/api/ai/generation-test', {
+          method: 'POST', body: JSON.stringify({
+            message: 'Reply with exactly: Nova connection test passed.', mode: 'cloud-only', provider: 'gemini',
+          }),
+        }, 180000)
+      if (provider === 'ollama') setOllamaStatus(health?.message || 'Connected.')
+      else if (provider === 'gemini') setGeminiStatus(health?.message || 'Connected.')
+      const usedProvider = generation.provider
+      const generatedText = 'text' in generation ? generation.text : generation.reply
+      setAiConnection(`${usedProvider === 'ollama' ? 'Ollama' : 'Gemini'} generation passed (${generation.model}): ${generatedText}`)
+      notify(`${usedProvider === 'ollama' ? 'Ollama' : 'Gemini'} generation successful`)
     } catch (e) {
-      setAiOnline(false)
       const message = e instanceof Error ? e.message : 'AI connection failed'
-      setAiConnection(message)
-      if (providerMode === 'local-only') setOllamaStatus(message)
+      setAiConnection(`${provider === 'ollama' ? 'Ollama' : 'Gemini'}: ${message}`)
+      if (provider === 'ollama') setOllamaStatus(message)
       else setGeminiStatus(message)
       notify(message)
     } finally { setCheckingAI(false) }
+  }
+
+  async function refreshOllamaModels() {
+    try {
+      const discovery = window.novaDesktop?.discoverOllamaModels
+        ? await window.novaDesktop.discoverOllamaModels()
+        : await discoverOllamaModels(LOCAL_API_BASE_URL)
+      setOllamaModels(discovery.models)
+      setOllamaStatus(discovery.message)
+      setOllamaModel(current => current && discovery.models.some(model => model.name === current)
+        ? current
+        : discovery.configured_model && discovery.models.some(model => model.name === discovery.configured_model)
+          ? discovery.configured_model
+          : discovery.models[0]?.name || '')
+    } catch (error) {
+      setOllamaModels([])
+      setOllamaStatus(error instanceof Error ? error.message : 'Local Ollama is unavailable.')
+    }
   }
 
   async function copyReply(text: string) {
@@ -588,7 +639,7 @@ export default function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark"><Sparkles size={21}/></div><div><div className="brand-name">nova<span>•</span></div><div className="brand-caption">PERSONAL INTELLIGENCE</div></div></div>
+      <div className="brand"><div className="brand-mark"><Sparkles size={21}/></div><div><div className="brand-name">NOVA AI<span>•</span></div><div className="brand-caption">PERSONAL AI CODING AGENT</div></div></div>
       <button className="new-chat" onClick={newChat}><Plus size={17}/> New conversation <span>Ctrl K</span></button>
       <div className="nav-label">WORKSPACE</div>
       <button className={`nav-item ${view==='chat'?'active':''}`} onClick={()=>setView('chat')}><MessageSquare size={17}/> AI Assistant</button>
@@ -649,6 +700,7 @@ export default function App() {
               apiBase={LOCAL_API_BASE_URL}
               project={projectSelection}
               providerMode={providerMode}
+              ollamaModel={ollamaModel}
               onChooseProject={() => void chooseProject()}
               onRefreshProject={refreshProject}
               initialTask={pendingAgentPrompt}
@@ -669,20 +721,20 @@ export default function App() {
       {view==='notes' && <section className="content-view"><div className="page-intro"><div className="eyebrow"><span/> YOUR KNOWLEDGE BASE</div><h1>Notes that move<br/><span>ideas forward.</span></h1><p>Capture the small things that become big breakthroughs.</p></div><div className="notes-layout"><div className="note-editor panel"><div className="panel-title"><FileText size={17}/><strong>{editingNote?'Edit note':'Create a note'}</strong></div><input value={noteTitle} onChange={e=>setNoteTitle(e.target.value)} placeholder="A title for this thought..." maxLength={200}/><textarea value={noteContent} onChange={e=>setNoteContent(e.target.value)} placeholder="Write your notes here..." rows={9}/><div className="editor-actions"><button className="subtle-button" onClick={()=>{setEditingNote(null);setNoteTitle('');setNoteContent('')}}>Clear</button><button className="primary-button" onClick={()=>void saveNote()}><Check size={15}/> Save note</button></div></div><div className="notes-list"><div className="list-toolbar"><div><strong>Saved notes</strong><span>{notes.length} total</span></div><div className="search-box"><Search size={14}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search notes"/></div></div>{filteredNotes.map(n=><article className="note-card" key={n.id}><div className="note-card-top"><span className="note-symbol">✳</span><div className="note-controls"><button title="Edit" onClick={()=>editNote(n)}><Settings2 size={14}/></button><button title="Delete" onClick={()=>void deleteNote(n.id)}><Trash2 size={14}/></button></div></div><h3>{n.title}</h3><p>{n.content||'No content yet.'}</p><small>Updated {new Date(n.updated_at).toLocaleDateString()}</small></article>)}{!filteredNotes.length&&<div className="empty-panel">No notes yet. Create your first one.</div>}</div></div></section>}
       {view==='documents' && <section className="content-view"><div className="page-intro"><div className="eyebrow"><span/> LOCAL KNOWLEDGE</div><h1>Your files.<br/><span>Your knowledge.</span></h1><p>Import PDF, DOCX, and TXT files for private, cited answers in Writer.</p></div><div className="document-layout"><div className="panel import-panel"><div className="panel-title"><FolderOpen size={17}/><strong>Import a document</strong></div><label className="drop-zone"><input type="file" accept=".txt,.pdf,.docx" onChange={e=>void importDocument(e.target.files?.[0])}/><div className="upload-icon"><Plus size={22}/></div><strong>Choose a PDF, DOCX, or TXT file</strong><span>Up to 10 MB · embeddings stay on local Ollama</span></label><div className="or-divider"><span>OR PASTE TEXT</span></div><input value={docName} onChange={e=>setDocName(e.target.value)} placeholder="Filename, e.g. project-notes.txt"/><textarea value={docContent} onChange={e=>setDocContent(e.target.value)} rows={7} placeholder="Paste document content here..."/><button className="primary-button full-button" onClick={()=>void savePastedDocument()}>Save to knowledge files <ArrowUp size={15}/></button></div><div className="document-list"><div className="list-toolbar"><div><strong>Imported files</strong><span>{documents.length} files</span></div></div>{documents.map(d=><article className="document-card" key={d.id}><div className="doc-icon"><FileText size={18}/></div><div><strong>{d.filename}</strong><span>{d.content?.length||0} characters · {d.indexed?'semantic index ready':'saved; waiting for Ollama embeddings'}</span></div>{d.indexed?<Check size={16} className="doc-check"/>:<Activity size={16} className="doc-check"/>}</article>)}{!documents.length&&<div className="empty-panel">Imported files will appear here.</div>}<div className="info-banner"><Activity size={17}/><div><strong>Private retrieval</strong><p>Text and Ollama embeddings stay in Nova’s SQLite database. Cloud AI only receives retrieved excerpts when you explicitly choose a cloud mode.</p></div></div></div></div></section>}
       {view==='autobots' && <section className="content-view autobots-view"><div className="page-intro"><div className="eyebrow"><span/> YOUR PERSONAL AI TEAM</div><h1>Meet your<br/><span>AI Autobots.</span></h1><p>Choose a specialist, give it a task, and get a focused result from your Nova assistant.</p></div><div className="bot-layout"><div className="bot-roster"><div className="list-toolbar"><div><strong>Your Autobots</strong><span>{bots.length} agents</span></div></div><div className="bot-cards">{bots.map(bot=><button key={bot.id} className={`bot-card ${selectedBot===bot.id?'chosen':''}`} onClick={()=>setSelectedBot(bot.id)}><div className={`bot-avatar ${bot.color}`}><Bot size={19}/></div><div className="bot-card-copy"><strong>{bot.name}</strong><span>{bot.role}</span><p>{bot.description}</p></div><span className="bot-select-mark">{selectedBot===bot.id?<Check size={14}/>:<ArrowUp size={14}/>}</span></button>)}</div><div className="panel bot-create"><div className="panel-title"><WandSparkles size={17}/><strong>Create an Autobot</strong></div><input value={botName} onChange={e=>setBotName(e.target.value)} placeholder="Bot name, e.g. Study coach" maxLength={50}/><input value={botRole} onChange={e=>setBotRole(e.target.value)} placeholder="What role should it play?" maxLength={100}/><textarea value={botDescription} onChange={e=>setBotDescription(e.target.value)} rows={3} placeholder="Describe how it should help..." maxLength={400}/><button className="primary-button full-button" onClick={createBot}><Plus size={14}/> Create bot</button></div></div><div className="bot-workspace"><div className="panel bot-runner"><div className="panel-title"><Play size={16}/><strong>Give your Autobot a task</strong></div><div className="active-bot-line"><div className={`bot-avatar small ${bots.find(b=>b.id===selectedBot)?.color||'cyan'}`}><Bot size={15}/></div><div><strong>{bots.find(b=>b.id===selectedBot)?.name}</strong><span>{bots.find(b=>b.id===selectedBot)?.role}</span></div></div>{selectedBot==='writer'&&<div className="writer-options"><label>Writing action<select value={writerAction} onChange={e=>setWriterAction(e.target.value as typeof writerAction)}><option value="generate">Generate content</option><option value="rewrite">Rewrite / improve</option><option value="grammar">Correct grammar</option><option value="summarize">Summarize</option><option value="expand">Expand content</option><option value="tone">Change tone</option><option value="document-qa">Ask about documents</option></select></label>{writerAction==='tone'&&<label>Tone<input value={writerTone} onChange={e=>setWriterTone(e.target.value)} maxLength={80}/></label>}{writerAction==='document-qa'&&<label>Documents (leave empty for all)<select multiple value={writerDocumentIds.map(String)} onChange={e=>setWriterDocumentIds(Array.from(e.target.selectedOptions,option=>Number(option.value)))}>{documents.map(document=><option key={document.id} value={document.id}>{document.filename}</option>)}</select></label>}</div>}<textarea value={botTask} onChange={e=>setBotTask(e.target.value)} rows={6} placeholder={selectedBot==='writer'&&writerAction==='document-qa'?'Ask a question about your imported documents...':selectedBot==='writer'&&writerAction==='generate'?'Describe what you want to write...':'Describe what you want this bot to do...'} onKeyDown={e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')void runBot()}}/><button className="primary-button full-button" disabled={!botTask.trim()||botBusy} onClick={()=>void runBot()}>{botBusy?<><Activity size={15}/> Streaming…</>:<><Play size={14}/> Run Autobot</>}</button><p className="bot-runner-hint">Runs through your connected Nova API · Ctrl + Enter to run</p></div>{aiConnection&&<div className="bot-note"><Activity size={15}/><span>{aiConnection}</span></div>}{botResult&&<div className="panel bot-result"><div className="result-heading"><div><div className="eyebrow"><span/> TASK RESULT</div><h3>{bots.find(b=>b.id===selectedBot)?.name} responded</h3></div><button className="subtle-button" onClick={()=>void copyReply(botResult)}><Copy size={13}/> Copy</button></div><div className="message-content"><MarkdownMessage text={botResult}/></div>{writerSources.length>0&&<div className="writer-source-list"><strong>Sources</strong>{writerSources.map(source=><span key={`${source.filename}:${source.chunk}`}><FileText size={13}/>{source.filename} · chunk {source.chunk}</span>)}</div>}</div>}<div className="bot-note"><Zap size={15}/><span>Autobots generate answers on request. They don’t run in the background or take external actions.</span></div></div></div></section>}
-      <footer className="statusbar"><div><span className="status-dot"/>{online?'API connected':'Waiting for API'} <span className="status-divider">·</span>{aiOnline===false?'AI offline':providerMode==='local-only'?'Local-only':providerMode==='cloud-only'?'Cloud-only':'Automatic routing'}<span className="status-divider">·</span> Nova v1.0</div><div title={apiUrl}><span>{apiUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')}</span><span className="status-divider">·</span><Globe2 size={13}/> Web + Desktop</div></footer>
+      <footer className="statusbar"><div><span className="status-dot"/>{online?'API connected':'Waiting for API'} <span className="status-divider">·</span>{aiOnline===false?'AI offline':providerMode==='local-only'?'Local-only':providerMode==='cloud-only'?'Cloud-only':'Automatic routing'}<span className="status-divider">·</span> Nova AI 1.2 Beta</div><div title={apiUrl}><span>{apiUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')}</span><span className="status-divider">·</span><Globe2 size={13}/> Web + Desktop</div></footer>
     </main>
     {toast && <div className="toast"><Check size={15}/>{toast}</div>}
     {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}>
       <div className="settings-modal" onClick={event=>event.stopPropagation()}>
         <div className="modal-heading">
-          <div><div className="eyebrow"><span/> PREFERENCES</div><h2>Workspace settings</h2></div>
+          <div><div className="eyebrow"><span/> PREFERENCES</div><h2>Settings</h2></div>
           <button className="icon-button" onClick={()=>setShowSettings(false)}><X size={17}/></button>
         </div>
         <div className="setting-row connection-setting">
           <div className="setting-icon"><Wifi size={17}/></div>
           <div className="connection-fields">
-            <strong>Nova API server URL</strong>
-            <p>Enter your deployed Nova API address. This desktop saves it for future launches.</p>
+            <strong>Nova API server</strong>
+            <p>Connect to the Nova API that stores your chats, notes, and documents.</p>
             <input aria-label="Nova API server URL" type="url" value={apiUrl} onChange={event=>setApiUrl(event.target.value)} onKeyDown={event=>{if(event.key==='Enter')void checkConnection()}} placeholder="https://your-nova-api.example.com" />
             {connectionResult&&<p className={online?'connection-result good':'connection-result error'} role="status">{connectionResult}</p>}
           </div>
@@ -691,38 +743,42 @@ export default function App() {
         <div className="connection-actions">
           <button className="subtle-button" disabled={checkingConnection} onClick={()=>void checkConnection()}>{checkingConnection?'Checking…':'Test connection'}</button>
           <button className="primary-button" disabled={checkingConnection||checkingAI||busy||botBusy} onClick={()=>void saveConnection()}>{checkingConnection?'Saving…':'Save server'}</button>
+          {isNovaDesktopApp()&&<button className="subtle-button" disabled={startingLocalApi} onClick={()=>void ensureLocalApi()}>{startingLocalApi?'Starting…':'Start local API'}</button>}
         </div>
         <div className="setting-row">
           <div className="setting-icon"><Bot size={17}/></div>
-          <div><strong>AI provider</strong><p>Conversation history stays with the backend that created it. Switching providers starts a separate history.</p></div>
+          <div><strong>AI provider</strong><p>Choose Local Only, Cloud Only, or Automatic. Gemini credentials stay on the Nova API server.</p></div>
         </div>
         <div className="ai-settings-grid">
           <label>Provider mode
             <select className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100" value={providerMode} disabled={busy||botBusy} onChange={event=>changeProviderMode(event.target.value)}>
-              <option value="local-only">Local Only · Ollama on this computer</option>
-              <option value="cloud-only">Cloud Only · Gemini via Nova API</option>
-              <option value="automatic">{isNovaDesktopApp()?'Automatic · prefer local, then Gemini':'Automatic · Gemini in web browsers'}</option>
+              <option value="local-only">Local Only · Ollama</option>
+              <option value="cloud-only">Cloud Only · Gemini</option>
+              <option value="automatic">Automatic · prefer Ollama, then Gemini</option>
             </select>
           </label>
-          <label>Ollama model
+          <label>Local Ollama model
             <select className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100" value={ollamaModel} onChange={event=>setOllamaModel(event.target.value)} disabled={!ollamaModels.length}>
-            {!ollamaModels.length && <option value="">{isNovaDesktopApp()?'No local models discovered':'Open Nova Desktop to discover local models'}</option>}
+            {!ollamaModels.length && <option value="">No local models discovered</option>}
               {ollamaModels.map(model=><option key={model.name} value={model.name}>{model.name}</option>)}
             </select>
           </label>
           <div className="ai-test-row">
-            <button className="subtle-button" disabled={checkingAI} onClick={()=>void testAIConnection()}>{checkingAI?'Testing…':'Test active provider'}</button>
+            <button className="subtle-button" disabled={checkingAI} onClick={()=>void testProviderConnection('ollama')}>{checkingAI?'Testing…':'Test Ollama'}</button>
+            <button className="subtle-button" disabled={checkingAI} onClick={()=>void testProviderConnection('gemini')}>{checkingAI?'Testing…':'Test Gemini'}</button>
+            <button className="subtle-button" disabled={checkingAI} onClick={()=>void testProviderConnection('automatic')}>{checkingAI?'Testing…':'Test Automatic'}</button>
+            <button className="subtle-button" onClick={()=>void refreshOllamaModels()}>Discover local models</button>
             <button className="subtle-button" onClick={()=>void refreshProviderStatus()}>Refresh status</button>
             <span className={aiConnection?'ai-test-message':''}>{aiConnection || 'No provider test has run.'}</span>
           </div>
-          <div className="grid gap-2 text-sm text-slate-400 sm:grid-cols-2">
-            <p>Local Ollama: <span className="text-slate-200">{ollamaStatus}</span></p>
-            <p>Cloud Gemini: <span className="text-slate-200">{geminiStatus}</span></p>
+          <div className="provider-status-grid">
+            <p><strong>Ollama</strong><span>{ollamaStatus}</span></p>
+            <p><strong>Gemini</strong><span>{geminiStatus}</span></p>
           </div>
-          {!isNovaDesktopApp()&&<p className="ai-key-note">The hosted web app does not connect to 127.0.0.1. Use Nova Desktop for local AI; a standalone service needs a separately secured browser integration.</p>}
+          {isNovaDesktopApp()&&<div className="provider-warning" role="status"><strong>Gemini generation is temporarily degraded</strong><span>The latest synthetic test received Google HTTP 503 (high demand). A connected status confirms API access, not successful generation. Local Ollama remains available.</span></div>}
           <p className="ai-key-note">Gemini credentials remain on the configured Nova API host. The desktop never sends secrets to the frontend.</p>
         </div>
-        <div className="setting-row"><div className="setting-icon"><FileText size={17}/></div><div><strong>Storage</strong><p>Chats, notes, and imported text are stored by the selected backend.</p></div></div>
+        <div className="setting-row"><div className="setting-icon"><FileText size={17}/></div><div><strong>Storage</strong><p>Chats, notes, and documents use the selected Nova API server. Changing servers opens that server’s separate history and files.</p></div></div>
       </div>
     </div>}
   </div>

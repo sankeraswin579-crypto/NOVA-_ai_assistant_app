@@ -47,10 +47,29 @@ test('the API URL handlers are registered and guarded', () => {
   }
 })
 
+test('local API recovery and Ollama discovery IPC handlers are guarded', () => {
+  const handlers = registeredHandlers(fs.readFileSync(MAIN_PATH, 'utf8'))
+  for (const channel of ['nova:ensure-local-api', 'nova:discover-ollama-models']) {
+    const handler = handlers.find(candidate => candidate.channel === channel)
+    assert.ok(handler, `${channel} is not registered`)
+    assert.ok(handler.block.includes('assertTrustedRenderer('), `${channel} must guard its caller`)
+  }
+})
+
+test('project file rename is exposed through a guarded IPC handler', () => {
+  const handlers = registeredHandlers(fs.readFileSync(MAIN_PATH, 'utf8'))
+  const handler = handlers.find(candidate => candidate.channel === 'nova:rename-project-file')
+  assert.ok(handler, 'rename IPC handler must be registered')
+  assert.ok(handler.block.includes('guardProjectAction('), 'rename handler must validate the selected project')
+  assert.match(handler.block, /Back up and rename/)
+})
+
 test('backend settings are loaded from the private development or user-data environment file', () => {
   const source = fs.readFileSync(MAIN_PATH, 'utf8')
   assert.match(source, /function loadBackendEnvironment\(/)
   assert.match(source, /path\.join\(__dirname, '\.\.', 'backend', '\.env'\)/)
   assert.match(source, /path\.join\(app\.getPath\('userData'\), '\.env'\)/)
   assert.match(source, /loadBackendEnvironment\(\)/)
+  assert.match(source, /const args = isDev/)
+  assert.match(source, /stdio: \['ignore', 'ignore', 'pipe'\]/)
 })

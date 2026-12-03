@@ -1,5 +1,11 @@
 # Changelog
 
+## Nova AI Desktop 1.3.0
+
+- Recover local coding-agent JSON generations when Ollama truncates a stream, without exposing partial responses.
+- Stop repeated identical tool calls and halt after repeated tool failures so invalid arguments do not consume the full run budget.
+- Keep generated file changes staged for review and apply them only after approval.
+
 ## Unreleased — unified integration
 
 Baseline: `integration/nova-evolution` @ `688a681` merged with

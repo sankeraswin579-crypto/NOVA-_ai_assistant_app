@@ -170,3 +170,88 @@ def test_missing_and_invalid_conversation_ids_are_reported(
         "conversation_id": 0,
     })
     assert invalid_chat_id.status_code == 422
+
+
+def test_notes_and_documents_persist_across_database_reopen(conversation_client):
+    client, database_url, state, reopen_database = conversation_client
+
+    note = client.post('/api/notes', json={'title': 'Persisted note', 'content': 'keep this'})
+    assert note.status_code == 200
+    note_id = note.json()['id']
+    document = client.post('/api/documents', json={
+        'filename': 'persisted.txt', 'content': 'Document body survives restart.',
+    })
+    assert document.status_code == 200
+    document_id = document.json()['id']
+
+    assert client.put(f'/api/notes/{note_id}', json={
+        'title': 'Edited note', 'content': 'edited content',
+    }).status_code == 200
+    state['engine'].dispose()
+    ensure_schema(database_url)
+    reopen_database()
+
+    notes = client.get('/api/notes').json()
+    documents = client.get('/api/documents').json()
+    assert any(item['id'] == note_id and item['title'] == 'Edited note' for item in notes)
+    assert any(item['id'] == document_id and item['filename'] == 'persisted.txt' for item in documents)
+    assert client.delete(f'/api/notes/{note_id}').status_code == 200
+    assert any(item['id'] == document_id for item in client.get('/api/documents').json())
+
+
+def test_provider_generation_test_does_not_create_conversation(conversation_client, monkeypatch):
+    client, _, _, _ = conversation_client
+    async def fake_generate(messages, **kwargs):
+        return type('Result', (), {'provider': 'gemini', 'model': 'test-model', 'text': 'test response'})()
+    monkeypatch.setattr('app.main.engine.generate', fake_generate)
+
+    response = client.post('/api/ai/generation-test', json={
+        'message': 'Reply briefly', 'mode': 'cloud-only', 'provider': 'gemini',
+    })
+    assert response.status_code == 200
+    assert response.json()['reply'] == 'test response'
+    assert client.get('/api/conversations').json() == []
+
+
+def test_automatic_provider_generation_test_is_local_only(conversation_client):
+    client, _, _, _ = conversation_client
+    remote = TestClient(client.app, client=('192.0.2.10', 1234))
+    response = remote.post('/api/ai/generation-test', json={
+        'message': 'Reply briefly', 'mode': 'automatic', 'provider': 'gemini',
+    })
+    assert response.status_code == 403
+
+
+def test_automatic_generation_test_uses_local_first_engine_path(conversation_client, monkeypatch):
+    client, _, _, _ = conversation_client
+    captured = {}
+    async def fake_generate(messages, **kwargs):
+        captured.update(kwargs)
+        return type('Result', (), {'provider': 'gemini', 'model': 'test-model', 'text': 'fallback response'})()
+    monkeypatch.setattr('app.main.engine.generate', fake_generate)
+
+    response = client.post('/api/ai/generation-test', json={
+        'message': 'Reply briefly', 'mode': 'automatic',
+    })
+    assert response.status_code == 200
+    assert captured['mode'] == 'automatic'
+    assert captured['provider'] is None
+    assert captured['allow_local_fallback'] is True
+    assert response.json()['provider'] == 'gemini'
+    assert client.get('/api/conversations').json() == []
+
+
+def test_generation_test_returns_safe_provider_error_without_history(conversation_client, monkeypatch):
+    from app.ai_engine import AIEngineError
+    client, _, _, _ = conversation_client
+    async def fail_generation(messages, **kwargs):
+        raise AIEngineError('Gemini API request timed out. Check outbound access from the Nova API host and retry.')
+    monkeypatch.setattr('app.main.engine.generate', fail_generation)
+
+    response = client.post('/api/ai/generation-test', json={
+        'message': 'Reply briefly', 'mode': 'cloud-only', 'provider': 'gemini',
+    })
+    assert response.status_code == 503
+    assert response.json()['detail'].startswith('Gemini API request timed out.')
+    assert 'Traceback' not in response.text
+    assert client.get('/api/conversations').json() == []

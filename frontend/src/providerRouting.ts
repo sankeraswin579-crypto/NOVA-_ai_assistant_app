@@ -80,10 +80,7 @@ export async function resolveChatRoute(
     if (preferredBackend === 'local') {
       throw new Error('This conversation belongs to Nova Desktop. Open it there to keep using its local history.')
     }
-    return cloudRoute(
-      'Automatic mode uses Gemini in the web app. Use Nova Desktop for local Ollama.',
-      'automatic',
-    )
+    return cloudRoute('Automatic mode uses Gemini through the configured Nova API.', 'automatic')
   }
 
   const localRoute = async (routeMode: 'local-only' | 'automatic' = 'local-only'): Promise<ChatRoute> => {

@@ -78,6 +78,8 @@ ALLOWED_COMMAND_PREFIXES = (
     "python -m flake8",
     "npm test",
     "npm run test",
+    "npm install",
+    "npm run dev",
     "npm run build",
     "npm run lint",
     "npm run typecheck",
@@ -233,9 +235,10 @@ TOOL_DEFINITIONS = [
         "name": "run_command",
         "description": (
             "Request native user approval to run an allow-listed development command inside the selected workspace. "
-            "Nova Desktop executes it only after approval. Supported commands include pytest, Python test/lint "
-            "commands, npm test/build/lint/typecheck, npx tsc/vitest/jest, node --test, cargo test/check, go test, "
-            "read-only git status/diff/log/show, and creating a branch or commit after approval."
+            "Nova Desktop executes it only after approval. Use exact prefixes: pytest; python -m pytest, unittest, "
+            "py_compile, mypy, ruff, or flake8; npm test, install, or run dev/test/build/lint/typecheck; "
+            "npx tsc/vitest/jest; node --test; cargo test/check; go test; or git status/diff/log/show/branch/commit. "
+            "Timeout must be between 5 and 180 seconds. Do not prepend another executable to these commands."
         ),
         "parameters": {
             "type": "object",

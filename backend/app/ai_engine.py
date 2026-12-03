@@ -22,9 +22,96 @@ _GEMINI_MAX_ATTEMPTS = 3
 _OLLAMA_MAX_ATTEMPTS = 3
 
 
-def _gemini_overloaded(error: Exception) -> bool:
-    """Return True when the error looks like a transient Gemini capacity issue."""
-    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 503
+def _gemini_response_diagnostic(response: httpx.Response, secret: str = "") -> dict[str, str | int | None]:
+    """Return a bounded, credential-safe summary of a Gemini error response.
+
+    Only Google error metadata is retained. Request contents and response headers
+    other than known request-ID fields are never logged.
+    """
+    import re
+
+    payload: dict = {}
+    try:
+        decoded = response.json()
+        if isinstance(decoded, dict):
+            payload = decoded
+    except (ValueError, TypeError):
+        pass
+
+    error = payload.get("error", {})
+    if not isinstance(error, dict):
+        error = {}
+    status_name = _safe_provider_message(str(error.get("status", "")), secret)
+    message = _safe_provider_message(str(error.get("message", "")), secret)
+    code = error.get("code") if isinstance(error.get("code"), (int, str)) else response.status_code
+    reason = status_name.upper()
+    lower_message = message.lower()
+
+    if "quota exceeded" in lower_message or "quota exhausted" in lower_message or "quota limit" in lower_message:
+        category = "quota_exhausted"
+    elif response.status_code == 429 or "rate limit" in lower_message or "too many requests" in lower_message:
+        category = "rate_limited"
+    elif reason == "RESOURCE_EXHAUSTED":
+        category = "quota_exhausted"
+    elif response.status_code in (401, 403) or reason in {"UNAUTHENTICATED", "PERMISSION_DENIED"}:
+        category = "authentication_or_permission"
+    elif response.status_code == 404 or reason == "NOT_FOUND":
+        category = "invalid_model_or_endpoint"
+    elif response.status_code == 400 or reason == "INVALID_ARGUMENT":
+        category = "request_compatibility"
+    elif response.status_code == 503 or reason == "UNAVAILABLE":
+        category = "temporary_overload"
+    elif response.status_code >= 500:
+        category = "upstream_failure"
+    else:
+        category = "provider_rejection"
+
+    request_id = None
+    for header_name in ("x-goog-request-id", "x-request-id", "x-guploader-uploadid"):
+        candidate = response.headers.get(header_name, "")
+        if candidate:
+            request_id = candidate
+            break
+    if not request_id:
+        details = error.get("details", [])
+        if isinstance(details, list):
+            for item in details:
+                if isinstance(item, dict) and isinstance(item.get("requestId"), str):
+                    request_id = item["requestId"]
+                    break
+    if request_id:
+        request_id = re.sub(r"[^A-Za-z0-9._:/-]", "", request_id)[:128] or None
+
+    safe_error_body = {
+        "code": code,
+        "status": status_name[:80] or None,
+        "message": message[:400] or None,
+    }
+    return {
+        "upstream_status": response.status_code,
+        "category": category,
+        "request_id": request_id,
+        "safe_body": json.dumps({"error": safe_error_body}, ensure_ascii=False, separators=(",", ":")),
+    }
+
+
+def _gemini_retryable(error: Exception) -> bool:
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    category = _gemini_response_diagnostic(error.response).get("category")
+    return category in {"temporary_overload", "rate_limited"}
+
+
+def _log_gemini_upstream_error(response: httpx.Response, secret: str, model: str, attempt: int) -> dict:
+    diagnostic = _gemini_response_diagnostic(response, secret)
+    record = {
+        "provider": "gemini",
+        "model": model,
+        "attempt": attempt,
+        **diagnostic,
+    }
+    logger.warning("Gemini upstream error %s", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+    return diagnostic
 
 
 def _gemini_retry_delay(attempt: int) -> float:
@@ -37,12 +124,12 @@ def _gemini_retry_after(error: httpx.HTTPStatusError) -> float | None:
     if not value:
         return None
     try:
-        return max(0.0, float(value))
+        return min(30.0, max(0.0, float(value)))
     except ValueError:
         try:
             retry_at = email.utils.parsedate_to_datetime(value)
             now = email.utils.parsedate_to_datetime(email.utils.formatdate(usegmt=True))
-            return max(0.0, (retry_at - now).total_seconds())
+            return min(30.0, max(0.0, (retry_at - now).total_seconds()))
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -212,26 +299,41 @@ def _provider_error(provider: ProviderName, error: Exception, *, secret: str = "
                     status_code=502,
                 )
         if provider == "gemini":
+            diagnostic = _gemini_response_diagnostic(error.response, secret)
             try:
-                payload = error.response.json()
-                provider_error = payload.get("error", {}) if isinstance(payload, dict) else {}
-                if isinstance(provider_error, dict):
-                    detail = _safe_provider_message(provider_error.get("message", ""), secret)
-                    reason = _safe_provider_message(provider_error.get("status", ""), secret)
-                    if reason and detail and reason.lower() not in detail.lower():
-                        detail = f"{reason}: {detail}"
-                    elif reason and not detail:
-                        detail = reason
-            except (ValueError, TypeError):
+                safe_error = json.loads(diagnostic["safe_body"])["error"]
+                detail = safe_error.get("message") or ""
+                reason = safe_error.get("status") or ""
+                if reason and detail and reason.lower() not in detail.lower():
+                    detail = f"{reason}: {detail}"
+                elif reason and not detail:
+                    detail = reason
+            except (KeyError, TypeError, ValueError):
                 pass
-        if provider == "gemini" and status == 403 and "quota" in detail.lower():
+        if provider == "gemini" and diagnostic["category"] == "quota_exhausted":
             return AIEngineError(
-                f"Gemini quota or rate limit reached (HTTP 403). {detail}", status_code=502,
+                f"Gemini quota exhausted (HTTP {status}). {detail or 'Check the Google AI project quota and billing.'}",
+                status_code=502,
             )
-        if provider == "gemini" and status == 503:
+        if provider == "gemini" and diagnostic["category"] == "rate_limited":
+            return AIEngineError(
+                f"Gemini rate limit reached (HTTP {status}). {detail or 'Wait briefly and retry.'}",
+                status_code=502,
+            )
+        if provider == "gemini" and diagnostic["category"] == "temporary_overload":
             return AIEngineError(
                 f"Gemini is temporarily unavailable (HTTP 503). {detail or 'Google reports temporary high demand. Please retry shortly.'}",
                 status_code=503,
+            )
+        if provider == "gemini" and diagnostic["category"] == "invalid_model_or_endpoint":
+            return AIEngineError(
+                f"Gemini model or endpoint was not found (HTTP {status}). {detail or 'Verify GEMINI_MODEL and API version.'}",
+                status_code=502,
+            )
+        if provider == "gemini" and diagnostic["category"] == "request_compatibility":
+            return AIEngineError(
+                f"Gemini rejected the request format (HTTP {status}). {detail or 'Check the GenerateContent request parameters.'}",
+                status_code=502,
             )
         if status in {401, 403}:
             if provider == "gemini":
@@ -323,6 +425,7 @@ class OllamaAdapter:
         timeout = httpx.Timeout(300, connect=10, read=300)
         while True:
             retry_delay: float | None = None
+            buffered_json: list[str] = []
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     request_body = {
@@ -359,8 +462,11 @@ class OllamaAdapter:
                             message = data.get("message") or {}
                             text = message.get("content", "") if isinstance(message, dict) else ""
                             if text:
-                                delivered_content = True
-                                yield text
+                                if response_format == "json":
+                                    buffered_json.append(text)
+                                else:
+                                    delivered_content = True
+                                    yield text
                             if data.get("done") is True:
                                 saw_done = True
                                 done_reason = data.get("done_reason")
@@ -370,9 +476,22 @@ class OllamaAdapter:
                             raise AIEngineError(
                                 "Ollama stopped at its output token limit. Reduce the change to one file or increase OLLAMA_NUM_PREDICT."
                             )
+                        if response_format == "json":
+                            result = "".join(buffered_json)
+                            if result:
+                                delivered_content = True
+                                yield result
                         return
             except (httpx.HTTPError, AIEngineError) as exc:
-                if delivered_content or not self._retryable(exc) or attempt + 1 >= _OLLAMA_MAX_ATTEMPTS:
+                retryable = self._retryable(exc) or (
+                    response_format == "json"
+                    and isinstance(exc, AIEngineError)
+                    and any(phrase in str(exc) for phrase in (
+                        "before its completion marker",
+                        "malformed streaming JSON before completing the response",
+                    ))
+                )
+                if delivered_content or not retryable or attempt + 1 >= _OLLAMA_MAX_ATTEMPTS:
                     if isinstance(exc, httpx.HTTPError):
                         raise _provider_error("ollama", exc) from exc
                     raise
@@ -419,11 +538,15 @@ class GeminiAdapter:
                     "role": "model" if item["role"] == "assistant" else "user",
                     "parts": [{"text": item["content"]}],
                 })
-        # Leave generation parameters at their model defaults. Gemini 3.6+ ignores
-        # custom sampling values, and Google documents that they will become 400s.
+        # Gemini 3.x uses thinkingLevel (not thinkingBudget). Keep sampling
+        # parameters unset; they are unsupported by the current Flash generation API.
         body = {"contents": contents}
         if system:
             body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system)}]}
+        if model.startswith(("gemini-3", "gemini-4")):
+            body["generationConfig"] = {
+                "thinkingConfig": {"thinkingLevel": settings.gemini_thinking_level}
+            }
         endpoint = f"{config.base_url}/models/{model}:streamGenerateContent?alt=sse"
 
         attempt = 0
@@ -459,16 +582,22 @@ class GeminiAdapter:
                                         yield part["text"]
                 return  # stream finished cleanly — exit retry loop
             except httpx.HTTPStatusError as exc:
-                if _gemini_overloaded(exc) and not delivered_content and attempt + 1 < _GEMINI_MAX_ATTEMPTS:
+                diagnostic = _log_gemini_upstream_error(exc.response, config.api_key, model, attempt + 1)
+                retryable = _gemini_retryable(exc)
+                if retryable and not delivered_content and attempt + 1 < _GEMINI_MAX_ATTEMPTS:
                     delay = _gemini_retry_after(exc)
                     if delay is None:
                         delay = _gemini_retry_delay(attempt)
-                    yield ProviderNotice("Gemini is temporarily overloaded. Retrying...")
+                    notice = (
+                        "Gemini is rate-limited. Retrying shortly..."
+                        if diagnostic["category"] == "rate_limited"
+                        else "Gemini is temporarily overloaded. Retrying..."
+                    )
+                    yield ProviderNotice(notice)
                     logger.warning(
-                        "Gemini returned HTTP 503 (attempt %d/%d). Retrying in %.1fs…",
-                        attempt + 1,
-                        _GEMINI_MAX_ATTEMPTS,
-                        delay,
+                        "Gemini retry scheduled attempt=%d/%d delay=%.1fs category=%s request_id=%s",
+                        attempt + 1, _GEMINI_MAX_ATTEMPTS, delay,
+                        diagnostic["category"], diagnostic["request_id"],
                     )
                     attempt += 1
                     await asyncio.sleep(delay)

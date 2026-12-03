@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, ChevronRight, FileCode, FolderOpen, Play, RefreshCw, RotateCcw, Search, Shield, Terminal, X, Zap } from 'lucide-react'
 import { apiAtBaseUrl, isNovaDesktopApp, streamApi } from './api'
 import type { ProviderMode } from './providerRouting'
+import { codingProviderSelection } from './codingProvider'
 import './CodingAgentPanel.css'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -90,6 +91,7 @@ type ProjectSelection = {
 type CodingAgentPanelProps = {
   apiBase: string
   providerMode: ProviderMode
+  ollamaModel: string
   project?: ProjectSelection | null
   onChooseProject?: () => void
   onRefreshProject?: () => Promise<void>
@@ -144,6 +146,7 @@ export function DiffViewer({ diff }: { diff: string }) {
 export default function CodingAgentPanel({
   apiBase,
   providerMode,
+  ollamaModel,
   project,
   onChooseProject,
   onRefreshProject,
@@ -164,6 +167,8 @@ export default function CodingAgentPanel({
     message: 'Checking local agent services…',
   })
   const [agentProviderStatus, setAgentProviderStatus] = useState('Checking local AI provider…')
+  const [providerTestStatus, setProviderTestStatus] = useState('')
+  const [providerTestBusy, setProviderTestBusy] = useState(false)
   const [liveEvents, setLiveEvents] = useState<{ type: string; data: any }[]>([])
   const [approvedPaths, setApprovedPaths] = useState<Set<string>>(new Set())
   const [expandedProposal, setExpandedProposal] = useState<string | null>(null)
@@ -173,6 +178,9 @@ export default function CodingAgentPanel({
   const [tasks, setTasks] = useState<CodingTask[]>([])
   const [showTaskList, setShowTaskList] = useState(false)
   const logsEndRef = useRef<HTMLDivElement>(null)
+  const providerSelection = codingProviderSelection(providerMode, ollamaModel)
+
+  useEffect(() => { setProviderTestStatus('') }, [providerMode, ollamaModel])
 
   // Sync active project from Electron Project Explorer
   useEffect(() => {
@@ -240,9 +248,9 @@ export default function CodingAgentPanel({
       try {
         const status = await apiAtBaseUrl<{ available: boolean; message: string }>(
           apiBase,
-          `/api/ai/providers/${provider}/health`,
+          `/api/ai/providers/${provider}/health${provider === 'ollama' && ollamaModel ? `?model=${encodeURIComponent(ollamaModel)}` : ''}`,
         )
-        return `${provider}: ${status.available ? 'available' : 'unavailable'} — ${status.message}`
+        return `${provider}: service ${status.available ? 'reachable' : 'unavailable'} — ${status.message}`
       } catch (error) {
         return `${provider}: unavailable — ${error instanceof Error ? error.message : 'health check failed'}`
       }
@@ -250,7 +258,32 @@ export default function CodingAgentPanel({
       if (active) setAgentProviderStatus(statuses.join(' · '))
     })
     return () => { active = false }
-  }, [apiBase, providerMode])
+  }, [apiBase, providerMode, ollamaModel])
+
+  async function testAgentProvider() {
+    setProviderTestBusy(true)
+    setProviderTestStatus('Running a temporary generation test…')
+    try {
+      const result = await apiAtBaseUrl<{ provider: string; model: string; reply: string }>(
+        apiBase,
+        '/api/ai/generation-test',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            message: 'Reply exactly: NOVA_CODING_AGENT_PROVIDER_OK',
+            mode: providerMode,
+            ...providerSelection,
+          }),
+        },
+        120000,
+      )
+      setProviderTestStatus(`Generation succeeded · ${result.provider} · ${result.model}`)
+    } catch (error) {
+      setProviderTestStatus(error instanceof Error ? `Generation failed · ${error.message}` : 'Generation failed · provider returned an unknown error.')
+    } finally {
+      setProviderTestBusy(false)
+    }
+  }
 
   // Auto-scroll logs
   useEffect(() => {
@@ -273,7 +306,7 @@ export default function CodingAgentPanel({
   async function runTask(taskId: number, workspaceSummary: string) {
     await streamApi(
       `/api/coding-tasks/${taskId}/run`,
-      { mode: providerMode, max_iterations: 30, auto_apply: false, workspace_summary: workspaceSummary },
+      { mode: providerMode, ...providerSelection, max_iterations: 30, auto_apply: false, workspace_summary: workspaceSummary },
       event => {
         const eventType = event.type || (event as any).event_type || 'status'
         setLiveEvents(events => [...events, { type: eventType, data: event }])
@@ -338,7 +371,7 @@ export default function CodingAgentPanel({
       setLiveEvents(e => [...e, { type: 'status', data: { message: 'Formulating implementation plan…' } }])
       const planned = await apiAtBaseUrl<CodingTask>(apiBase, `/api/coding-tasks/${created.id}/plan`, {
         method: 'POST',
-        body: JSON.stringify({ mode: providerMode, workspace_summary: workspaceSummary }),
+        body: JSON.stringify({ mode: providerMode, ...providerSelection, workspace_summary: workspaceSummary }),
       })
       setCurrentTask(planned)
       setLiveEvents(e => [...e, { type: 'status', data: { message: `Plan ready · ${planned.plan.length} steps` } }])
@@ -397,7 +430,7 @@ export default function CodingAgentPanel({
     try {
       const result = await apiAtBaseUrl<CodeReviewResult>(apiBase, `/api/coding-tasks/${currentTask.id}/review`, {
         method: 'POST',
-        body: JSON.stringify({ mode: providerMode }),
+        body: JSON.stringify({ mode: providerMode, ...providerSelection }),
       })
       setReview(result)
     } catch (err: any) {
@@ -607,7 +640,10 @@ export default function CodingAgentPanel({
           </div>
           <div className="agent-workspace-banner">
             <Zap size={14} />
-            <div><strong>AI routing: {providerMode}</strong><span>{agentProviderStatus}</span></div>
+            <div><strong>AI routing: {providerMode}</strong><span>{agentProviderStatus}</span>{providerTestStatus && <span role="status">{providerTestStatus}</span>}</div>
+            <button className="subtle-button" disabled={providerTestBusy || busy || !agentAvailability.ready} onClick={() => void testAgentProvider()}>
+              {providerTestBusy ? <><Activity size={12}/> Testing…</> : 'Test generation'}
+            </button>
           </div>
           <div className={`agent-capability-status ${agentAvailability.ready ? 'ready' : 'unavailable'}`}>
             <span className="agent-status-dot" />

@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Nova AI API",
-    version="1.1.0",
+    version="1.2.0",
     description="Local-first assistant API",
     lifespan=lifespan,
 )
@@ -402,6 +402,34 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/ai/generation-test")
+async def test_ai_generation(payload: ChatRequest, request: Request):
+    """Generate a short provider test response without creating database records."""
+    if payload.conversation_id is not None or payload.project_files:
+        raise HTTPException(422, "Generation tests cannot include conversations or project files.")
+    mode = payload.mode or "cloud-only"
+    if mode == "automatic" and not is_local_project_request(request):
+        raise HTTPException(403, "Automatic provider tests must run through the local Nova API.")
+    messages = [
+        {"role": "system", "content": "You are completing a connection test. Reply with one short sentence."},
+        {"role": "user", "content": payload.message},
+    ]
+    try:
+        result = await engine.generate(
+            messages,
+            mode=mode,
+            provider=payload.provider,
+            model=payload.model,
+            allow_local_fallback=is_local_project_request(request),
+        )
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+    except Exception:
+        logger.exception("Provider generation test failed unexpectedly.")
+        raise HTTPException(502, "Provider generation test failed unexpectedly. Check the Nova API logs.")
+    return {"provider": result.provider, "model": result.model, "reply": result.text}
 
 @app.post("/api/writer/stream")
 async def stream_writer(payload: WriterRequest, db: Session = Depends(get_db)):

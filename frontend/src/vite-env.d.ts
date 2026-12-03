@@ -82,6 +82,15 @@ declare global {
       desktop: boolean
       getApiUrl: () => Promise<string>
       setApiUrl: (url: string) => Promise<string>
+      discoverOllamaModels: () => Promise<{
+        provider: 'ollama'
+        available: boolean
+        configured_model: string
+        models: { name: string; size?: number | null; modified_at?: string | null }[]
+        message: string
+      }>
+      ensureLocalApi: () => Promise<{ ready: boolean; url: string; message: string }>
+      testProviderGeneration: (provider: 'ollama' | 'gemini' | 'automatic', model: string | undefined, apiBase: string, mode: 'local-only' | 'cloud-only' | 'automatic') => Promise<{ provider: 'ollama' | 'gemini'; model: string; text: string }>
       chooseProject: () => Promise<{ id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence } | null>
       refreshProject: (projectId: string) => Promise<{ id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence }>
       readProjectFiles: (projectId: string, paths: string[]) => Promise<ProjectFile[]>
@@ -92,6 +101,7 @@ declare global {
       saveEditorFile: (projectId: string, change: { path: string; originalContent: string; proposedContent: string }) => Promise<{ saved: boolean; path?: string; backupPath?: string }>
       createProjectFile: (projectId: string, path: string, content: string) => Promise<{ created: boolean; path: string }>
       deleteProjectFile: (projectId: string, path: string) => Promise<{ deleted: boolean; path?: string; backupPath?: string }>
+      renameProjectFile: (projectId: string, path: string, newName: string) => Promise<{ renamed: boolean; path?: string; previousPath?: string; backupPath?: string }>
       listProjectTests: (projectId: string) => Promise<{ id: string; label: string }[]>
       runProjectTest: (projectId: string, commandId: string, approved: boolean) => Promise<{ approved: boolean; command?: string; exitCode?: number | null; output: string }>
       gitStatus: (projectId: string) => Promise<GitStatusResult>

@@ -11,6 +11,7 @@ const { supportsLocalProviderDiscovery, waitForBackendReady } = require('./backe
 
 let mainWindow
 let backendProcess
+let backendStartPromise
 let selectedProjectRoot
 let selectedProjectId
 const activeAgentCommands = new Map()
@@ -66,6 +67,74 @@ ipcMain.handle('nova:set-api-url', async (event, value) => {
   fs.mkdirSync(app.getPath('userData'), { recursive: true })
   fs.writeFileSync(path.join(app.getPath('userData'), 'settings.json'), JSON.stringify({ apiUrl }, null, 2))
   return url
+})
+
+ipcMain.handle('nova:discover-ollama-models', async event => {
+  assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
+  const url = new URL('/api/ai/ollama/models', defaultApiUrl)
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, { timeout: 8000 }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { body += chunk })
+      response.on('end', () => {
+        let data
+        try { data = JSON.parse(body) } catch { return reject(new Error(`Local Nova API returned an invalid model list (HTTP ${response.statusCode}).`)) }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          return reject(new Error(data.detail || `Local Nova API rejected Ollama model discovery (HTTP ${response.statusCode}).`))
+        }
+        resolve(data)
+      })
+    })
+    request.on('timeout', () => request.destroy(new Error('Local Ollama model discovery timed out after 8 seconds.')))
+    request.on('error', error => reject(new Error(`Could not reach local Nova API at ${defaultApiUrl}: ${error.message}`)))
+  })
+})
+
+ipcMain.handle('nova:ensure-local-api', async event => {
+  assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
+  const ready = await startBackend()
+  return { ready, url: defaultApiUrl, message: ready ? 'Local Nova API is ready.' : 'Local Nova API could not start. Check the desktop backend logs and packaged sidecar.' }
+})
+
+ipcMain.handle('nova:test-provider-generation', async (event, provider, model, apiBase, mode = 'cloud-only') => {
+  assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
+  if (!['ollama', 'gemini', 'automatic'].includes(provider)) throw new Error('Invalid AI provider.')
+  if (!['local-only', 'cloud-only', 'automatic'].includes(mode)) throw new Error('Invalid provider mode.')
+  if (typeof apiBase !== 'string') throw new Error('Invalid Nova API address.')
+  let base
+  try { base = new URL(apiBase) } catch { throw new Error('Invalid Nova API address.') }
+  if (!['http:', 'https:'].includes(base.protocol) || !base.hostname) throw new Error('Invalid Nova API address.')
+  if ((provider === 'ollama' || mode === 'automatic') && !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) {
+    throw new Error('Ollama generation tests must use the local Nova API.')
+  }
+  const url = new URL('/api/ai/generation-test', base)
+  const body = JSON.stringify({
+    message: 'Reply with exactly: Nova connection test passed.',
+    mode, provider: provider === 'automatic' ? undefined : provider,
+    ...(typeof model === 'string' && model.trim() ? { model: model.trim() } : {}),
+  })
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http
+    const request = transport.request(url, {
+      method: 'POST', timeout: 180000,
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'Content-Length': Buffer.byteLength(body) },
+    }, response => {
+      let responseBody = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { responseBody += chunk })
+      response.on('end', () => {
+        let result
+        try { result = JSON.parse(responseBody) } catch { return reject(new Error(`Nova API returned an invalid generation-test response (HTTP ${response.statusCode}).`)) }
+        if (response.statusCode < 200 || response.statusCode >= 300) return reject(new Error(result.detail || `Nova API rejected generation (HTTP ${response.statusCode}).`))
+        if (!result.reply) return reject(new Error('Nova API completed without a generated response.'))
+        resolve({ provider: result.provider, model: result.model, text: result.reply })
+      })
+    })
+    request.on('timeout', () => request.destroy(new Error('Provider generation test timed out.')))
+    request.on('error', error => reject(new Error(`Could not reach Nova API at ${url.origin}: ${error.message}`)))
+    request.end(body)
+  })
 })
 
 ipcMain.handle('nova:choose-project', async event => {
@@ -202,6 +271,24 @@ ipcMain.handle('nova:delete-project-file', async (event, projectId, relativePath
   assertProjectId(selectedProjectId, projectId)
   const backupRoot = path.join(app.getPath('userData'), 'project-backups')
   return projectAccess.deleteProjectFile(projectRoot, backupRoot, relativePath, true)
+})
+
+ipcMain.handle('nova:rename-project-file', async (event, projectId, relativePath, newName) => {
+  const projectRoot = guardProjectAction(event, projectId)
+  await projectAccess.readEditorFile(projectRoot, relativePath)
+  if (typeof newName !== 'string' || newName.length > 255) throw new Error('Enter a valid file name.')
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Back up and rename'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Rename ${relativePath} to ${newName}?`,
+    detail: 'Nova will save a backup under user data before moving the file. The rename stays in the same project folder.',
+  })
+  if (confirmation.response !== 1) return { renamed: false }
+  assertProjectId(selectedProjectId, projectId)
+  const backupRoot = path.join(app.getPath('userData'), 'project-backups')
+  return projectAccess.renameProjectFile(projectRoot, backupRoot, relativePath, newName, true)
 })
 
 function resolveWorkspaceCommand(executable, args) {
@@ -480,6 +567,16 @@ function inspectLocalApi(url = defaultApiUrl) {
 }
 
 async function startBackend() {
+  if (backendStartPromise) return backendStartPromise
+  backendStartPromise = startBackendOnce()
+  try {
+    return await backendStartPromise
+  } finally {
+    backendStartPromise = null
+  }
+}
+
+async function startBackendOnce() {
   const existingApi = await inspectLocalApi(defaultApiUrl)
   if (existingApi === 'ready') return true
   if (existingApi === 'incompatible') {
@@ -510,7 +607,7 @@ async function startBackend() {
   const child = spawn(executable, args, {
     cwd,
     windowsHide: true,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
     env: {
       ...process.env,
       NOVA_DATABASE_URL: process.env.NOVA_DATABASE_URL || `sqlite:///${path.join(app.getPath('userData'), 'nova.db').replace(/\\/g, '/')}`,
@@ -519,6 +616,12 @@ async function startBackend() {
   })
   backendProcess = child
   let spawnError = null
+  let startupLog = ''
+  child.stderr.on('data', chunk => {
+    const line = chunk.toString().replace(/(api[_ -]?key\s*[:=]\s*)\S+/ig, '$1[redacted]')
+    startupLog = `${startupLog}${line}`.slice(-12000)
+    console.error('Nova backend:', line.trimEnd())
+  })
   child.on('error', error => {
     spawnError = error
     console.error('Nova backend could not start:', error.message)
@@ -537,7 +640,9 @@ async function startBackend() {
     console.info(`Nova local API is ready at ${defaultApiUrl}.`)
     return true
   } catch (error) {
-    console.error(`Nova local API startup failed at ${defaultApiUrl}:`, error.message)
+    console.error(`Nova local API startup failed at ${defaultApiUrl}:`, error.message, startupLog)
+    if (backendProcess === child && !child.killed) child.kill()
+    if (backendProcess === child) backendProcess = null
     return false
   }
 }

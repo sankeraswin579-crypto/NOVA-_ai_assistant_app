@@ -85,6 +85,7 @@ async def review_diff_with_ai(
         mode=mode,
         provider=provider,
         model=model,
+        allow_local_fallback=mode == "automatic",
     )
 
     cleaned = result.text.strip()
@@ -348,6 +349,8 @@ class CodingAgentOrchestrator:
             provider=provider,
             model=model,
             workspace_summary=resolved_summary,
+            # Execute edits through the existing checkpoint mechanism only when
+            # requested by the desktop's explicit approval workflow.
             auto_apply=auto_apply,
             on_stage_proposal=on_stage_proposal if auto_apply else None,
             should_cancel=should_cancel,

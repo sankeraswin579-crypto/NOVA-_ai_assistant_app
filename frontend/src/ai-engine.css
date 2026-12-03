@@ -8,8 +8,13 @@
 .ai-settings-grid select:focus,.ai-settings-grid input:focus,.writer-options select:focus,.writer-options input:focus{border-color:#67e8f966}
 .ai-test-row{grid-column:1/-1;display:flex;align-items:center;gap:10px}
 .ai-test-row>span{font-size:9px;color:#8795b0;overflow-wrap:anywhere}
+.provider-status-grid{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.provider-status-grid p{display:flex;flex-direction:column;gap:6px;margin:0;padding:11px;border:1px solid var(--line);border-radius:8px;background:#0a101c;font-size:9px;line-height:1.5;color:#aab8d0;overflow-wrap:anywhere}
+.provider-status-grid strong{font-size:10px;color:#e4ebfc}
 .ai-test-message{color:#9fe9cf!important}
 .ai-key-note{grid-column:1/-1;margin:0;color:#6f7e99;font-size:9px;line-height:1.55}
+.provider-warning{grid-column:1/-1;display:flex;flex-direction:column;gap:4px;padding:11px 12px;border:1px solid #9a6b2e88;border-radius:8px;background:#3a271544;color:#e8c995;font-size:10px;line-height:1.5}
+.provider-warning strong{color:#ffd68b;font-size:10px}
 .settings-modal{max-height:min(90vh,820px);overflow-y:auto}
 .writer-options{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:0 0 11px}
 .writer-options label:has(select[multiple]){grid-column:1/-1}
@@ -19,4 +24,4 @@
 .writer-source-list strong{font-size:9px;color:#8695b0}
 .writer-source-list span{display:inline-flex;align-items:center;gap:5px;padding:5px 7px;border:1px solid var(--line);border-radius:6px;color:#aab8d0;font-size:9px}
 .writer-source-list svg{color:var(--cyan)}
-@media(max-width:640px){.ai-runtime-pill{display:none}.ai-settings-grid{grid-template-columns:1fr}.ai-test-row,.ai-key-note{grid-column:auto}.writer-options{grid-template-columns:1fr}.writer-options label:has(select[multiple]){grid-column:auto}}
+@media(max-width:640px){.ai-runtime-pill{display:none}.ai-settings-grid{grid-template-columns:1fr}.ai-test-row,.ai-key-note,.provider-status-grid,.provider-warning{grid-column:auto}.provider-status-grid{grid-template-columns:1fr}.writer-options{grid-template-columns:1fr}.writer-options label:has(select[multiple]){grid-column:auto}}

@@ -17,6 +17,45 @@ from pydantic import ValidationError
 import pytest
 
 
+def test_planner_preserves_provider_failure_instead_of_reporting_a_fallback_plan(monkeypatch):
+    from app.ai_engine import AIEngineError
+    from app.agents.planner import generate_initial_plan
+
+    async def failed_generation(*args, **kwargs):
+        raise AIEngineError("Gemini rate limit or quota reached (HTTP 429).")
+
+    monkeypatch.setattr("app.agents.planner.engine.generate", failed_generation)
+    with pytest.raises(AIEngineError, match="Gemini rate limit or quota reached"):
+        asyncio.run(generate_initial_plan("Add a feature", "temporary", mode="cloud-only"))
+
+
+def test_coding_agent_automatic_mode_enables_local_first_fallback(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    calls = []
+
+    async def complete_generation(messages, **kwargs):
+        calls.append(kwargs)
+        return AIResult(
+            json.dumps({
+                "thought": "The project was inspected.",
+                "action": None,
+                "completed_step_id": None,
+                "is_complete": True,
+                "summary": "No changes were needed.",
+            }),
+            "ollama",
+            "llama3.2:3b",
+        )
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", complete_generation)
+    context = TaskContext(3, "Inspect this project", "temporary", str(tmp_path))
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)), mode="automatic", provider="ollama", model="llama3.2:3b")
+
+    assert asyncio.run(loop.step()) is False
+    assert calls[0]["allow_local_fallback"] is True
+
+
 def test_tool_registry_overlay_and_patch_file(tmp_path):
     target = tmp_path / "calc.py"
     target.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
@@ -99,6 +138,11 @@ def test_run_command_rejects_injection_and_requires_desktop_approval(tmp_path):
     assert res.status == "approval_required"
     assert res.output == {"command": "python -m py_compile ok.py", "timeout": 60}
 
+    install = registry.execute("run_command", {"command": "npm install"})
+    assert install.status == "approval_required"
+    dev_server = registry.execute("run_command", {"command": "npm run dev"})
+    assert dev_server.status == "approval_required"
+
 
 def test_execution_loop_cancels_an_in_flight_provider_request(monkeypatch, tmp_path):
     async def blocked_generation(*args, **kwargs):
@@ -141,6 +185,40 @@ def test_execution_loop_reports_provider_failures_without_generic_success(monkey
     assert context.status == "failed"
     assert "HTTP 503" in context.error_message
     assert any(event["type"] == "error" and "runner is loading" in event["message"] for event in events)
+
+
+def test_execution_loop_recovers_bad_arguments_and_stops_repeated_tool_calls(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    responses = [
+        {"tool": "create_file", "parameters": {"path": "new.py"}},
+        {"tool": "create_file", "parameters": {"path": "new.py", "content": "VALUE = 1\n"}},
+        {"tool": "create_file", "parameters": {"path": "new.py", "content": "VALUE = 1\n"}},
+        {"thought": "The proposal is ready.", "action": None, "is_complete": True, "summary": "Ready for approval."},
+    ]
+
+    async def fake_generate(*args, **kwargs):
+        response = responses.pop(0)
+        if "tool" in response:
+            response = {"thought": "Act on the current step.", "action": response, "is_complete": False}
+        return AIResult(json.dumps(response), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", fake_generate)
+    context = TaskContext(5, "Create a file", "temporary", str(tmp_path), max_iterations=8)
+    registry = ToolRegistry(str(tmp_path), proposals_overlay=context.proposals)
+    loop = ExecutionLoop(context, registry)
+
+    assert asyncio.run(loop.step()) is True  # malformed arguments return a repairable tool error
+    assert context.tool_history[-1]["status"] == "error"
+    assert "content" in context.tool_history[-1]["error"]
+    assert asyncio.run(loop.step()) is True  # corrected arguments stage a proposal
+    assert asyncio.run(loop.step()) is True  # repeated call is rejected without executing again
+    assert "Repeated the identical tool call" in context.tool_history[-1]["error"]
+    assert asyncio.run(loop.step()) is False
+
+    assert context.status == "awaiting_approval"
+    assert not (tmp_path / "new.py").exists()
+    assert context.proposals["new.py"]["proposed_content"] == "VALUE = 1\n"
 
 
 def test_execution_loop_rejects_empty_and_incomplete_model_json(tmp_path):
