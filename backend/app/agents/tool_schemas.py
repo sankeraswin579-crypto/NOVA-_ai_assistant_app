@@ -13,9 +13,16 @@ class ReadFileInput(StrictToolModel):
 
 
 class CreateFileInput(StrictToolModel):
-    path: str = Field(description="Relative path of the new file to create.")
+    path: str = Field(description="Relative path of a new file including filename and extension; this tool cannot create a directory by itself.")
     content: str = Field(description="Complete source code content for the new file.")
     overwrite: bool = Field(default=False, description="Set true to overwrite if file already exists.")
+
+    @field_validator("path")
+    @classmethod
+    def require_file_path(cls, value: str) -> str:
+        if value.strip().endswith(("/", "\\")):
+            raise ValueError("create_file needs a filename, not a directory. Use a path such as backend/tasks.py.")
+        return value
 
 
 class EditFileInput(StrictToolModel):
@@ -58,6 +65,16 @@ class ListDirectoryInput(StrictToolModel):
     depth: int = Field(default=2, ge=0, le=5, description="Directory traversal depth.")
 
 
+class FindFilesInput(StrictToolModel):
+    pattern: str = Field(min_length=1, description="Filename substring or glob pattern (e.g. '*.py', 'auth', 'src/*.ts').")
+    path: str = Field(default=".", description="Relative directory to search within.")
+    max_results: int = Field(default=50, ge=1, le=200, description="Maximum matching file paths to return.")
+
+
+class GetSymbolsInput(StrictToolModel):
+    path: str = Field(min_length=1, description="Relative path of a source file to extract function/class/type symbols from.")
+
+
 class GitStatusInput(StrictToolModel):
     include_untracked: bool = Field(default=True, description="Include untracked files in status output.")
 
@@ -75,10 +92,14 @@ class GitLogInput(StrictToolModel):
 ALLOWED_COMMAND_PREFIXES = (
     "pytest",
     "python -m pytest",
+    "python3 -m pytest",
     "python -m unittest",
+    "python3 -m unittest",
     "python -m py_compile",
+    "python3 -m py_compile",
     "python -m mypy",
     "python -m ruff",
+    "ruff check",
     "python -m flake8",
     "npm test",
     "npm run test",
@@ -86,10 +107,18 @@ ALLOWED_COMMAND_PREFIXES = (
     "npm run dev",
     "npm run build",
     "npm run lint",
+    "npm run check",
     "npm run typecheck",
+    "npm run type-check",
     "npx tsc",
     "npx vitest",
     "npx jest",
+    "npx eslint",
+    "pnpm test",
+    "pnpm run test",
+    "pnpm build",
+    "pnpm lint",
+    "pnpm typecheck",
     "node --test",
     "cargo test",
     "cargo check",
@@ -125,6 +154,8 @@ class ToolCall(StrictToolModel):
         "patch_file",
         "delete_file",
         "search_files",
+        "find_files",
+        "get_symbols",
         "list_directory",
         "run_command",
         "git_status",
@@ -158,7 +189,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "create_file",
-        "description": "Create or stage a new file with complete, production-ready content.",
+        "description": "Create or stage one new file with complete content. Include its filename and extension; this tool does not create directories.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -224,8 +255,32 @@ TOOL_DEFINITIONS = [
         },
     },
     {
+        "name": "find_files",
+        "description": "Find workspace files by filename substring or glob pattern (e.g. '*.test.ts', 'auth').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Filename substring or glob pattern."},
+                "path": {"type": "string", "description": "Optional relative directory."},
+                "max_results": {"type": "integer", "description": "Max matching files."},
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "name": "get_symbols",
+        "description": "Extract classes, functions, and type definitions with line numbers from a source file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative source file path."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
         "name": "list_directory",
-        "description": "Inspect files and subdirectories in the workspace.",
+        "description": "Inspect one existing workspace directory (paths like src or tests are valid). Use the returned paths to read relevant files; do not repeat an unchanged listing.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -299,6 +354,8 @@ TOOL_INPUT_MODELS: dict[str, type[StrictToolModel]] = {
     "patch_file": PatchFileInput,
     "delete_file": DeleteFileInput,
     "search_files": SearchFilesInput,
+    "find_files": FindFilesInput,
+    "get_symbols": GetSymbolsInput,
     "list_directory": ListDirectoryInput,
     "run_command": RunCommandInput,
     "git_status": GitStatusInput,
@@ -308,3 +365,19 @@ TOOL_INPUT_MODELS: dict[str, type[StrictToolModel]] = {
 
 for tool_definition in TOOL_DEFINITIONS:
     tool_definition["parameters"] = TOOL_INPUT_MODELS[tool_definition["name"]].model_json_schema()
+
+
+# Ollama's /api/chat expects native function definitions. These are derived from
+# the exact Pydantic models used by ToolRegistry, so provider schemas and runtime
+# validation cannot silently drift apart.
+OLLAMA_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": item["name"],
+            "description": item["description"],
+            "parameters": TOOL_INPUT_MODELS[item["name"]].model_json_schema(),
+        },
+    }
+    for item in TOOL_DEFINITIONS
+]

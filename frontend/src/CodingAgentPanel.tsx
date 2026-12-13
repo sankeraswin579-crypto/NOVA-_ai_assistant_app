@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, ChevronRight, FileCode, FolderOpen, Play, RefreshCw, RotateCcw, Search, Shield, Terminal, X, Zap } from 'lucide-react'
-import { apiAtBaseUrl, isNovaDesktopApp, streamApi } from './api'
+import { apiAtBaseUrl, isNovaDesktopApp, streamApi, type OllamaModel } from './api'
 import type { ProviderMode } from './providerRouting'
 import { codingProviderSelection } from './codingProvider'
 import './CodingAgentPanel.css'
@@ -42,6 +42,7 @@ type Checkpoint = {
 type CodingTask = {
   id: number
   task: string
+  permission_mode?: 'read_only' | 'workspace_write'
   project_name: string
   workspace_path: string
   status: TaskStatus
@@ -92,6 +93,11 @@ type CodingAgentPanelProps = {
   apiBase: string
   providerMode: ProviderMode
   ollamaModel: string
+  ollamaModels?: OllamaModel[]
+  ollamaStatus?: string
+  onSelectOllamaModel?: (model: string) => void
+  onRefreshOllama?: () => Promise<void>
+  onStartOllama?: () => Promise<void>
   project?: ProjectSelection | null
   onChooseProject?: () => void
   onRefreshProject?: () => Promise<void>
@@ -147,6 +153,11 @@ export default function CodingAgentPanel({
   apiBase,
   providerMode,
   ollamaModel,
+  ollamaModels = [],
+  ollamaStatus = '',
+  onSelectOllamaModel,
+  onRefreshOllama,
+  onStartOllama,
   project,
   onChooseProject,
   onRefreshProject,
@@ -154,6 +165,10 @@ export default function CodingAgentPanel({
   onClearInitialTask,
 }: CodingAgentPanelProps) {
   const [task, setTask] = useState('')
+  const [followUp, setFollowUp] = useState('')
+  const [autoApplyMode, setAutoApplyMode] = useState(true)
+  const [readOnlyTask, setReadOnlyTask] = useState(false)
+  const [startingOllama, setStartingOllama] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [cloudContextConsent, setCloudContextConsent] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -303,10 +318,10 @@ export default function CodingAgentPanel({
     setApprovedPaths(new Set(currentTask.proposals.map(p => p.path)))
   }
 
-  async function runTask(taskId: number, workspaceSummary: string) {
+  async function runTask(taskId: number, workspaceSummary: string, autoApply = autoApplyMode) {
     await streamApi(
       `/api/coding-tasks/${taskId}/run`,
-      { mode: providerMode, ...providerSelection, max_iterations: 30, auto_apply: false, workspace_summary: workspaceSummary },
+      { mode: providerMode, ...providerSelection, max_iterations: 30, auto_apply: autoApply, workspace_summary: workspaceSummary },
       event => {
         const eventType = event.type || (event as any).event_type || 'status'
         setLiveEvents(events => [...events, { type: eventType, data: event }])
@@ -335,7 +350,8 @@ export default function CodingAgentPanel({
     )
   }
 
-  async function startAgent() {
+  async function startAgent(customTaskText?: string) {
+    const requestedTask = (customTaskText ?? task).trim()
     if (!isNovaDesktopApp()) {
       setError('Local project coding requires Nova Desktop. Hosted web chat does not have local file or command access.')
       return
@@ -344,7 +360,7 @@ export default function CodingAgentPanel({
       setError(agentAvailability.message)
       return
     }
-    if (!project?.id || !project.rootPath || !task.trim()) {
+    if (!project?.id || !project.rootPath || !requestedTask) {
       setError('Choose a project workspace in Nova Desktop before starting a coding task.')
       return
     }
@@ -367,10 +383,11 @@ export default function CodingAgentPanel({
       const created = await apiAtBaseUrl<CodingTask>(apiBase, '/api/coding-tasks', {
         method: 'POST',
         body: JSON.stringify({
-          task: task.trim(),
+          task: requestedTask,
           project_name: projectName.trim() || project.name || 'project',
           workspace_path: project.rootPath,
           cloud_context_consent: cloudContextConsent,
+          permission_mode: readOnlyTask ? 'read_only' : 'auto',
         }),
       })
       setCurrentTask(created)
@@ -383,12 +400,46 @@ export default function CodingAgentPanel({
       setCurrentTask(planned)
       setLiveEvents(e => [...e, { type: 'status', data: { message: `Plan ready · ${planned.plan.length} steps` } }])
 
-      setLiveEvents(e => [...e, { type: 'status', data: { message: 'Review-first mode: no project files are changed until you approve the proposed diffs.' } }])
-      await runTask(planned.id, workspaceSummary)
+      const effectiveReadOnly = planned.permission_mode === 'read_only'
+      setLiveEvents(e => [...e, {
+        type: 'status',
+        data: {
+          message: effectiveReadOnly
+            ? 'Read-only task: backend-enforced inspection only. File changes and terminal commands are disabled.'
+            : autoApplyMode
+              ? 'Autonomous Edit & Verify mode: non-destructive edits are checkpointed to disk so tests run on real code (1-click Rollback available).'
+              : 'Review-first mode: no project files are changed until you approve the proposed diffs.',
+        },
+      }])
+      await runTask(planned.id, workspaceSummary, autoApplyMode && !effectiveReadOnly)
+      if (autoApplyMode && !effectiveReadOnly && onRefreshProject) await onRefreshProject()
     } catch (err: any) {
       setError(err?.message || 'Agent failed')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function startFollowUp() {
+    if (!currentTask || !followUp.trim() || busy) return
+    const nextPrompt = [
+      `Follow-up on previous task: ${currentTask.task}`,
+      currentTask.summary ? `Previous result: ${currentTask.summary}` : '',
+      `New instruction: ${followUp.trim()}`,
+    ].filter(Boolean).join('\n\n').slice(0, 9500)
+    setFollowUp('')
+    setTask(nextPrompt)
+    await startAgent(nextPrompt)
+  }
+
+  async function handleStartOllama() {
+    if (!onStartOllama || startingOllama) return
+    setStartingOllama(true)
+    try {
+      await onStartOllama()
+      if (onRefreshOllama) await onRefreshOllama()
+    } finally {
+      setStartingOllama(false)
     }
   }
 
@@ -617,12 +668,40 @@ export default function CodingAgentPanel({
             Task description
             <textarea
               rows={3}
-              placeholder="Build a login system in React + FastAPI, fix failing tests, or refactor a module…"
+              placeholder="Build a login system in React + FastAPI, fix failing tests, or refactor a module… (Ctrl+Enter to run)"
               value={task}
               onChange={e => setTask(e.target.value)}
+              onKeyDown={e => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && task.trim() && project?.rootPath && isNovaDesktopApp() && agentAvailability.ready && !busy) {
+                  e.preventDefault()
+                  void startAgent()
+                }
+              }}
               disabled={busy}
             />
           </label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+            {[
+              { label: 'Explain architecture', prompt: 'Inspect the repository structure and main entry points, then explain how this project works. Do not modify any files.', readOnly: true },
+              { label: 'Review git diff', prompt: 'Inspect git status and git diff, and summarize the uncommitted changes and any potential issues. Do not modify any files.', readOnly: true },
+              { label: 'Fix failing tests', prompt: 'Run the project test suite, diagnose any failing tests, implement the minimal fix, and re-run tests to verify.', readOnly: false },
+              { label: 'Write unit tests', prompt: 'Inspect the core modules and existing test suite, add focused unit tests for uncovered edge cases, and run the tests.', readOnly: false },
+            ].map(preset => (
+              <button
+                key={preset.label}
+                type="button"
+                className="subtle-button"
+                disabled={busy}
+                onClick={() => {
+                  setTask(preset.prompt)
+                  setReadOnlyTask(preset.readOnly)
+                  if (!preset.readOnly) setAutoApplyMode(true)
+                }}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
           <div className="agent-form-grid">
             <label className="intel-field">
               Project name
@@ -645,12 +724,60 @@ export default function CodingAgentPanel({
               />
             </label>
           </div>
+          <div className="agent-form-grid">
+            <label className="intel-field">
+              Execution mode
+              <select
+                value={readOnlyTask ? 'read-only' : autoApplyMode ? 'autonomous' : 'review-first'}
+                onChange={e => {
+                  const value = e.target.value
+                  setReadOnlyTask(value === 'read-only')
+                  if (value !== 'read-only') setAutoApplyMode(value === 'autonomous')
+                }}
+                disabled={busy}
+              >
+                <option value="read-only">Read-Only (Inspection Only)</option>
+                <option value="autonomous">Autonomous Edit &amp; Verify (Checkpointed)</option>
+                <option value="review-first">Review-First (Stage Proposals Only)</option>
+              </select>
+            </label>
+            <label className="intel-field">
+              Local Ollama model
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <select
+                  value={ollamaModel}
+                  onChange={e => onSelectOllamaModel?.(e.target.value)}
+                  disabled={busy || !ollamaModels.length || providerMode === 'cloud-only'}
+                  style={{ flex: 1 }}
+                >
+                  {!ollamaModels.length && <option value="">No local models discovered</option>}
+                  {ollamaModels.filter(m => !m.is_embedding).map(m => (
+                    <option key={m.name} value={m.name}>
+                      {m.name}{m.coding_capable ? ' · coder' : ''}{m.running ? ' · running' : ''}
+                    </option>
+                  ))}
+                </select>
+                {onRefreshOllama && (
+                  <button type="button" className="subtle-button" onClick={() => void onRefreshOllama()} title="Refresh local Ollama models" disabled={busy}>
+                    <RefreshCw size={13} />
+                  </button>
+                )}
+              </div>
+            </label>
+          </div>
           <div className="agent-workspace-banner">
             <Zap size={14} />
-            <div><strong>AI routing: {providerMode}</strong><span>{agentProviderStatus}</span>{providerTestStatus && <span role="status">{providerTestStatus}</span>}</div>
-            <button className="subtle-button" disabled={providerTestBusy || busy || !agentAvailability.ready} onClick={() => void testAgentProvider()}>
-              {providerTestBusy ? <><Activity size={12}/> Testing…</> : 'Test generation'}
-            </button>
+            <div><strong>AI routing: {providerMode}</strong><span>{ollamaStatus || agentProviderStatus}</span>{providerTestStatus && <span role="status">{providerTestStatus}</span>}</div>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              {onStartOllama && providerMode !== 'cloud-only' && !ollamaModels.length && (
+                <button className="primary-button" disabled={startingOllama || busy} onClick={() => void handleStartOllama()}>
+                  {startingOllama ? 'Starting…' : 'Start Ollama'}
+                </button>
+              )}
+              <button className="subtle-button" disabled={providerTestBusy || busy || !agentAvailability.ready} onClick={() => void testAgentProvider()}>
+                {providerTestBusy ? <><Activity size={12}/> Testing…</> : 'Test generation'}
+              </button>
+            </div>
           </div>
           <div className={`agent-capability-status ${agentAvailability.ready ? 'ready' : 'unavailable'}`}>
             <span className="agent-status-dot" />
@@ -880,6 +1007,29 @@ export default function CodingAgentPanel({
             <div className="agent-error">
               <AlertCircle size={14} />
               <span>{error || currentTask.error_message}</span>
+            </div>
+          )}
+
+          {/* Follow-up prompt (Codex-style iterative continuation) */}
+          {!isRunning && !pendingCommand && (
+            <div className="agent-followup-box" style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px' }}>
+              <input
+                type="text"
+                value={followUp}
+                onChange={e => setFollowUp(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && followUp.trim() && !busy) {
+                    e.preventDefault()
+                    void startFollowUp()
+                  }
+                }}
+                placeholder="Ask a follow-up (e.g. 'Add unit tests for this' or 'Fix the failing check')…"
+                disabled={busy}
+                style={{ flex: 1, padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border-subtle)', background: 'var(--bg-elevated)', color: 'var(--fg-primary)' }}
+              />
+              <button className="primary-button" disabled={busy || !followUp.trim()} onClick={() => void startFollowUp()}>
+                <Play size={13} /> Follow up
+              </button>
             </div>
           )}
         </div>

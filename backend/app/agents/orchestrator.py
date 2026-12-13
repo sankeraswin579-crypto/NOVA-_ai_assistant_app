@@ -25,6 +25,7 @@ from .execution_loop import ExecutionLoop
 from .planner import generate_initial_plan
 from .task_context import TaskContext
 from .tool_registry import ToolRegistry
+from .task_permissions import resolve_task_permission_mode
 
 logger = logging.getLogger(__name__)
 
@@ -134,8 +135,10 @@ class CodingAgentOrchestrator:
         project_name: str,
         workspace_path: str,
         cloud_context_consent: bool = False,
+        permission_mode: str = "workspace_write",
     ) -> CodingTask:
         """Initialize a new autonomous coding task record."""
+        permission_mode = resolve_task_permission_mode(task_text, permission_mode)
         task = CodingTask(
             task=task_text,
             project_name=project_name,
@@ -144,7 +147,7 @@ class CodingAgentOrchestrator:
             plan="[]",
             proposals="{}",
             cloud_context_consent=cloud_context_consent,
-            execution_state="{}",
+            execution_state=json.dumps({"permission_mode": permission_mode}),
         )
         self.db.add(task)
         self.db.commit()
@@ -214,6 +217,10 @@ class CodingAgentOrchestrator:
                 mode=mode,
                 provider=provider,
                 model=model,
+                permission_mode=resolve_task_permission_mode(
+                    task.task,
+                    json.loads(task.execution_state or "{}").get("permission_mode", "auto"),
+                ),
             )
         except Exception as error:
             task.status = "failed"
@@ -319,28 +326,47 @@ class CodingAgentOrchestrator:
 
         _CANCELLED_TASK_IDS.discard(task_id)
 
+        execution_state = json.loads(task.execution_state or "{}")
+        permission_mode = resolve_task_permission_mode(
+            task.task,
+            execution_state.get("permission_mode", "auto"),
+        )
+        # A read-only permission can never enter autonomous disk-apply mode,
+        # even if a stale or modified client submits auto_apply=true.
+        auto_apply = bool(auto_apply and permission_mode != "read_only")
         context = TaskContext(
             task_id=task.id,
             goal=task.task,
             project_name=task.project_name,
             workspace_root=task.workspace_path,
             max_iterations=max_iterations,
+            permission_mode=permission_mode,
         )
         context.plan = json.loads(task.plan) if task.plan else []
         if task.proposals:
             proposals_dict = json.loads(task.proposals)
             if isinstance(proposals_dict, dict):
                 context.proposals = proposals_dict
-        execution_state = json.loads(task.execution_state or "{}")
         context.iteration = int(execution_state.get("iteration", 0))
         context.tool_history = execution_state.get("tool_history", [])
+        saved_agent_messages = execution_state.get("agent_messages", [])
+        context.agent_messages = saved_agent_messages if isinstance(saved_agent_messages, list) else []
         context.pending_approval = execution_state.get("pending_approval")
         context.provider = execution_state.get("provider")
         context.model = execution_state.get("model")
         saved_failures = execution_state.get("failed_call_counts", {})
         context.failed_call_counts = saved_failures if isinstance(saved_failures, dict) else {}
+        saved_repeats = execution_state.get("repeated_call_counts", {})
+        context.repeated_call_counts = saved_repeats if isinstance(saved_repeats, dict) else {}
+        saved_cache = execution_state.get("inspection_cache", {})
+        context.inspection_cache = saved_cache if isinstance(saved_cache, dict) else {}
+        context.no_progress_count = max(0, int(execution_state.get("no_progress_count", 0) or 0))
 
-        registry = ToolRegistry(task.workspace_path, proposals_overlay=context.proposals)
+        registry = ToolRegistry(
+            task.workspace_path,
+            proposals_overlay=context.proposals,
+            permission_mode=context.permission_mode,
+        )
         active_checkpoint: dict[str, Any] = {
             "checkpoint_id": f"cp-{uuid.uuid4().hex[:12]}",
             "files_manifest": [],

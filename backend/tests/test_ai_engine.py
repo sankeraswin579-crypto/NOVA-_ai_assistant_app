@@ -955,3 +955,128 @@ def test_generate_and_stream_surface_provider_usage(monkeypatch):
         [{"role": "user", "content": "request"}], mode="cloud-first",
     )))
     assert events[-1] == {"type": "done", "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+
+
+def test_ollama_auto_selects_installed_coding_model_when_default_unset(monkeypatch):
+    from app.ai_engine import OllamaAdapter
+
+    class AutoOllama(OllamaAdapter):
+        def __init__(self):
+            self.selected_models = []
+
+        async def list_models(self, config):
+            return [
+                {"name": "nomic-embed-text:latest", "is_embedding": True, "coding_capable": False},
+                {"name": "qwen2.5-coder:7b", "is_embedding": False, "coding_capable": True},
+            ]
+
+        async def stream(self, config, model, messages, usage=None, response_format=None, temperature=None):
+            self.selected_models.append(model)
+            yield "ok"
+
+    adapter = AutoOllama()
+    monkeypatch.setitem(_ADAPTERS, "ollama", adapter)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: ProviderConfig("ollama", "", "http://127.0.0.1:11434"))
+
+    result = asyncio.run(AIEngine().generate([{"role": "user", "content": "hi"}], mode="local-only"))
+    assert result.model == "qwen2.5-coder:7b"
+    assert adapter.selected_models == ["qwen2.5-coder:7b"]
+
+
+def test_ollama_config_update_rejects_non_loopback_and_applies_bounds(monkeypatch):
+    from app.config import settings
+
+    original_url = settings.ollama_base_url
+    original_ctx = settings.ollama_num_ctx
+    original_temp = settings.ollama_coding_temperature
+    try:
+        with pytest.raises(AIEngineError, match="loopback"):
+            AIEngine().update_ollama_config(base_url="https://remote-ollama.example.com")
+
+        updated = AIEngine().update_ollama_config(
+            base_url="http://127.0.0.1:11434/",
+            num_ctx=16384,
+            coding_temperature=0.05,
+            keep_alive="15m",
+        )
+        assert updated["base_url"] == "http://127.0.0.1:11434"
+        assert updated["num_ctx"] == 16384
+        assert updated["coding_temperature"] == 0.05
+        assert updated["keep_alive"] == "15m"
+    finally:
+        settings.ollama_base_url = original_url
+        settings.ollama_num_ctx = original_ctx
+        settings.ollama_coding_temperature = original_temp
+
+
+
+def test_ollama_normalizes_native_tool_call_conversation_without_dropping_fields():
+    from app.ai_engine import _normalize_messages
+
+    assistant_tool_call = {
+        "id": "call-1",
+        "function": {"name": "list_directory", "arguments": {"path": "frontend/src"}},
+    }
+    normalized = _normalize_messages([
+        {"role": "system", "content": "system"},
+        {"role": "assistant", "content": "", "tool_calls": [assistant_tool_call]},
+        {"role": "tool", "tool_name": "list_directory", "content": '{"status":"success"}'},
+        {"role": "user", "content": "continue"},
+        {"role": "developer", "content": "must be omitted"},
+    ])
+
+    assert normalized == [
+        {"role": "system", "content": "system"},
+        {"role": "assistant", "content": "", "tool_calls": [assistant_tool_call]},
+        {"role": "tool", "content": '{"status":"success"}', "tool_name": "list_directory"},
+        {"role": "user", "content": "continue"},
+    ]
+
+
+def test_ollama_native_tool_generation_sends_function_schemas_and_returns_calls(monkeypatch):
+    from app.ai_engine import AIEngine, ProviderConfig
+
+    captured = {}
+    calls = [{"id": "call-1", "function": {"name": "list_directory", "arguments": {"path": "frontend/src", "depth": 1}}}]
+
+    class Response:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {
+                "message": {"role": "assistant", "content": "", "tool_calls": calls},
+                "done": True,
+                "done_reason": "tool_calls",
+                "prompt_eval_count": 100,
+                "eval_count": 10,
+            }
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, **kwargs):
+            captured.update(url=url, **kwargs)
+            return Response()
+
+    config = ProviderConfig("ollama", "llama3.2:3b", "http://127.0.0.1:11434")
+    monkeypatch.setattr("app.ai_engine.httpx.AsyncClient", Client)
+    monkeypatch.setattr("app.ai_engine.provider_config", lambda name: config)
+
+    result = asyncio.run(AIEngine().generate(
+        [{"role": "user", "content": "inspect frontend/src"}],
+        mode="local-only",
+        tools=[{"type": "function", "function": {"name": "list_directory", "parameters": {"type": "object"}}}],
+        response_format="json",
+    ))
+
+    assert captured["url"].endswith("/api/chat")
+    assert captured["json"]["stream"] is False
+    assert captured["json"]["tools"][0]["function"]["name"] == "list_directory"
+    assert "format" not in captured["json"]
+    assert result.tool_calls == calls
+    assert result.assistant_message["tool_calls"] == calls
+    assert result.usage == {"prompt_tokens": 100, "completion_tokens": 10}

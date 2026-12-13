@@ -128,6 +128,49 @@ def resolve_safe_workspace_path(workspace_root: str, relative_path: str, allow_c
     return target_path
 
 
+def resolve_safe_workspace_directory(workspace_root: str, relative_path: str) -> Path:
+    """Resolve a directory path using directory rules, not source-file extensions."""
+    if not workspace_root or not relative_path:
+        raise WorkspaceSecurityError("Workspace root and relative directory must be specified.")
+
+    norm_rel = relative_path.replace("\\", "/").strip()
+    posix_path = PurePosixPath(norm_rel)
+    if posix_path.is_absolute() or ":" in norm_rel or ".." in posix_path.parts:
+        raise WorkspaceSecurityError("Path traversal or absolute paths are strictly prohibited.")
+
+    root_path = Path(workspace_root).resolve()
+    if norm_rel in ("", "."):
+        target_path = root_path
+        parts: tuple[str, ...] = ()
+    else:
+        parts = posix_path.parts
+        if any(
+            part.lower() in IGNORED_DIRECTORIES
+            or part.lower().startswith(".env")
+            or SENSITIVE_NAME_PATTERN.search(part)
+            for part in parts
+        ):
+            raise WorkspaceSecurityError(f"Access to directory '{norm_rel}' is forbidden by workspace policy.")
+        target_path = (root_path.joinpath(*parts)).resolve()
+
+    try:
+        target_path.relative_to(root_path)
+    except ValueError as error:
+        raise WorkspaceSecurityError("Target directory escapes the designated workspace.") from error
+
+    current = root_path
+    for segment in parts:
+        current = current / segment
+        if current.exists() and current.is_symlink():
+            raise WorkspaceSecurityError(f"Symbolic link detected in path: '{segment}'. Symlinks are not permitted.")
+
+    if not target_path.exists():
+        raise FileNotFoundError(f"Directory '{norm_rel}' does not exist in workspace.")
+    if not target_path.is_dir():
+        raise WorkspaceSecurityError(f"Path '{norm_rel}' is not a directory.")
+    return target_path
+
+
 def read_workspace_file(
     workspace_root: str,
     relative_path: str,
@@ -179,12 +222,7 @@ def list_workspace_directory(
 ) -> dict[str, Any]:
     """Safely list files and subdirectories respecting depth limits and ignore rules."""
     root_path = Path(workspace_root).resolve()
-    if relative_path and relative_path != ".":
-        target_dir = resolve_safe_workspace_path(workspace_root, relative_path, allow_create=False)
-        if not target_dir.is_dir():
-            raise WorkspaceSecurityError(f"Path '{relative_path}' is not a directory.")
-    else:
-        target_dir = root_path
+    target_dir = resolve_safe_workspace_directory(workspace_root, relative_path)
 
     entries = []
 
@@ -298,4 +336,110 @@ def search_workspace_files(
                     if len(results) >= max_results:
                         return {"query": query, "total_matches": len(results), "results": results}
 
+
+def find_workspace_files(
+    workspace_root: str,
+    pattern: str,
+    relative_path: str = ".",
+    max_results: int = 100,
+) -> dict[str, Any]:
+    """Find workspace files matching a filename or path glob/substring pattern."""
+    import fnmatch
+
+    query = (pattern or "").strip()
+    if not query:
+        return {"pattern": pattern, "total_matches": 0, "files": []}
+
+    root_path = Path(workspace_root).resolve()
+    start_dir = resolve_safe_workspace_directory(workspace_root, relative_path)
+    has_glob = any(ch in query for ch in ("*", "?", "["))
+    lower_query = query.lower()
+    matches: list[dict[str, Any]] = []
+
+    for current_root, dirs, files in os.walk(start_dir):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d.lower() not in IGNORED_DIRECTORIES
+            and not d.lower().startswith(".env")
+            and not SENSITIVE_NAME_PATTERN.search(d)
+        )
+        for file in sorted(files):
+            full_path = Path(current_root) / file
+            try:
+                rel_path = full_path.relative_to(root_path).as_posix()
+            except ValueError:
+                continue
+            if not is_allowed_relative_path(rel_path):
+                continue
+            rel_lower = rel_path.lower()
+            name_lower = file.lower()
+            matched = (
+                fnmatch.fnmatch(rel_lower, lower_query) or fnmatch.fnmatch(name_lower, lower_query)
+                if has_glob
+                else lower_query in rel_lower
+            )
+            if matched:
+                matches.append({
+                    "path": rel_path,
+                    "name": file,
+                    "size": full_path.stat().st_size,
+                })
+                if len(matches) >= max_results:
+                    return {"pattern": query, "total_matches": len(matches), "files": matches}
+
+    return {"pattern": query, "total_matches": len(matches), "files": matches}
+
     return {"query": query, "total_matches": len(results), "results": results}
+
+
+def find_workspace_files(
+    workspace_root: str,
+    pattern: str,
+    relative_path: str = ".",
+    max_results: int = 100,
+) -> dict[str, Any]:
+    """Find workspace files matching a filename or path glob/substring pattern."""
+    import fnmatch
+
+    query = (pattern or "").strip()
+    if not query:
+        return {"pattern": pattern, "total_matches": 0, "files": []}
+
+    root_path = Path(workspace_root).resolve()
+    start_dir = resolve_safe_workspace_directory(workspace_root, relative_path)
+    has_glob = any(ch in query for ch in ("*", "?", "["))
+    lower_query = query.lower()
+    matches: list[dict[str, Any]] = []
+
+    for current_root, dirs, files in os.walk(start_dir):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d.lower() not in IGNORED_DIRECTORIES
+            and not d.lower().startswith(".env")
+            and not SENSITIVE_NAME_PATTERN.search(d)
+        )
+        for file in sorted(files):
+            full_path = Path(current_root) / file
+            try:
+                rel_path = full_path.relative_to(root_path).as_posix()
+            except ValueError:
+                continue
+            if not is_allowed_relative_path(rel_path):
+                continue
+            rel_lower = rel_path.lower()
+            name_lower = file.lower()
+            matched = (
+                fnmatch.fnmatch(rel_lower, lower_query) or fnmatch.fnmatch(name_lower, lower_query)
+                if has_glob
+                else lower_query in rel_lower
+            )
+            if matched:
+                matches.append({
+                    "path": rel_path,
+                    "name": file,
+                    "size": full_path.stat().st_size,
+                })
+                if len(matches) >= max_results:
+                    return {"pattern": query, "total_matches": len(matches), "files": matches}
+
+    return {"pattern": query, "total_matches": len(matches), "files": matches}

@@ -23,9 +23,10 @@ from .schemas import (
     WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
     CodingTaskCreate, CodingTaskPlanRequest, CodingTaskStepRequest, CodingTaskApprovalRequest,
     CodingTaskRollbackRequest, CodingTaskReviewRequest, CodingTaskToolResultRequest, ProjectDiffReviewRequest,
-    CodingTaskOut, CodingTaskEventOut, CheckpointOut,
+    CodingTaskOut, CodingTaskEventOut, CheckpointOut, OllamaConfigUpdate, OllamaPullRequest,
 )
 from .agents.orchestrator import CodingAgentOrchestrator, review_diff_with_ai
+from .agents.task_permissions import resolve_task_permission_mode
 from .workspace.checkpoint_manager import StaleFileError, RollbackError
 from .assistant import (
     _contains_sensitive_project_value, generate_agent_response,
@@ -160,9 +161,14 @@ def serialize_coding_task(task: CodingTask) -> dict:
         for cp in (task.checkpoints or [])
     ]
 
+    permission_mode = resolve_task_permission_mode(
+        task.task,
+        execution_state.get("permission_mode", "auto"),
+    )
     return {
         "id": task.id,
         "task": task.task,
+        "permission_mode": permission_mode,
         "project_name": task.project_name,
         "workspace_path": task.workspace_path,
         "status": task.status,
@@ -217,6 +223,52 @@ async def list_ollama_models(request: Request):
         return await engine.list_ollama_models()
     except AIEngineError as error:
         raise HTTPException(error.status_code, str(error)) from error
+
+
+@app.get("/api/ai/ollama/config")
+def get_ollama_config(request: Request):
+    if not is_local_project_request(request):
+        raise HTTPException(403, "Ollama configuration is restricted to the local Nova API.")
+    return engine.get_ollama_config()
+
+
+@app.put("/api/ai/ollama/config")
+def update_ollama_config(payload: OllamaConfigUpdate, request: Request):
+    if not is_local_project_request(request):
+        raise HTTPException(403, "Ollama configuration is restricted to the local Nova API.")
+    try:
+        return engine.update_ollama_config(
+            base_url=payload.base_url,
+            model=payload.model,
+            embedding_model=payload.embedding_model,
+            num_ctx=payload.num_ctx,
+            num_predict=payload.num_predict,
+            keep_alive=payload.keep_alive,
+            coding_temperature=payload.coding_temperature,
+        )
+    except AIEngineError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+
+
+@app.post("/api/ai/ollama/pull")
+async def pull_ollama_model(payload: OllamaPullRequest, request: Request):
+    if not is_local_project_request(request):
+        raise HTTPException(403, "Ollama model downloads are restricted to the local Nova API.")
+
+    async def events():
+        try:
+            async for item in engine.pull_ollama_model(payload.model):
+                yield _event(item)
+        except AIEngineError as error:
+            yield _event({"type": "error", "details": str(error), "status_code": error.status_code})
+        except Exception as error:
+            yield _event({"type": "error", "details": _safe_stream_error(error)})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 @app.get("/api/ai/providers/{provider}/health")
 async def check_ai_provider(provider: ProviderName, model: str | None = Query(default=None, max_length=160)):
@@ -975,6 +1027,7 @@ def create_coding_task(payload: CodingTaskCreate, request: Request, db: Session 
         project_name=payload.project_name,
         workspace_path=str(workspace_path),
         cloud_context_consent=payload.cloud_context_consent,
+        permission_mode=resolve_task_permission_mode(payload.task, payload.permission_mode),
     )
     return serialize_coding_task(task)
 
@@ -1026,8 +1079,10 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
     if not task_record:
         raise HTTPException(404, "Coding task not found.")
     _require_coding_task_cloud_consent(task_record, payload.mode or settings.ai_default_mode)
-    if payload.auto_apply:
-        raise HTTPException(422, "Automatic file application is disabled. Review and approve each proposed change explicitly.")
+    if task_record.status in ("planning", "executing", "applying"):
+        raise HTTPException(409, "This coding task is already active; wait for its current run to finish.")
+    if task_record.status in ("completed", "cancelled", "rolled_back"):
+        raise HTTPException(409, f"This coding task cannot be resumed from status '{task_record.status}'. Create a new task instead.")
 
     async def event_stream():
         events_queue: list[dict] = []
@@ -1045,7 +1100,7 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
                     mode=payload.mode or settings.ai_default_mode,
                     provider=payload.provider,
                     model=payload.model,
-                    auto_apply=False,
+                    auto_apply=bool(payload.auto_apply),
                     workspace_summary=payload.workspace_summary or "",
                     on_event=collect,
                 )
@@ -1099,6 +1154,63 @@ async def run_coding_task(task_id: int, payload: CodingTaskStepRequest, request:
     )
 
 
+def _update_native_tool_result_message(state: dict, result_record: dict) -> bool:
+    """Replace the provisional approval_required tool message with the real desktop result.
+
+    Ollama expects one tool message for each assistant function call. The execution loop
+    stores a provisional message before pausing for the native desktop approval dialog;
+    when the user responds, update that message rather than leaving stale "not run" text
+    in the resumable conversation.
+    """
+    messages = state.get("agent_messages")
+    if not isinstance(messages, list):
+        return False
+
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        tool_name = message.get("tool_name") or message.get("name")
+        if tool_name != result_record.get("tool"):
+            continue
+        try:
+            previous = json.loads(message.get("content") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(previous, dict) or previous.get("status") != "approval_required":
+            continue
+
+        content = {
+            "status": result_record.get("status", "error"),
+            "output": result_record.get("output"),
+            "error": result_record.get("error"),
+            "message": (
+                "The command was approved and finished successfully. Use this actual result; do not repeat the same command unless further verification is necessary."
+                if result_record.get("status") == "success"
+                else "The user rejected this command, so it was not run. Choose a different safe verification step if needed."
+                if result_record.get("error") == "User rejected command execution."
+                else "The command was approved and ran, but returned a non-zero exit code. Inspect the output and decide how to recover."
+            ),
+        }
+        serialized = json.dumps(content, ensure_ascii=False, default=str)
+        if len(serialized) > 10000:
+            output_data = content.get("output")
+            if isinstance(output_data, dict) and isinstance(output_data.get("output"), str):
+                output_data = dict(output_data)
+                output_data["output"] = output_data["output"][-7000:]
+                content["output"] = output_data
+            serialized = json.dumps(content, ensure_ascii=False, default=str)
+        if len(serialized) > 10000:
+            # Keep valid JSON even if an unusual result shape is larger than expected.
+            serialized = json.dumps({
+                "status": result_record.get("status", "error"),
+                "error": result_record.get("error") or "Command output was too large to include.",
+                "message": "Command result was truncated to protect the model context window.",
+            }, ensure_ascii=False)
+        message["content"] = serialized
+        return True
+    return False
+
+
 @app.post("/api/coding-tasks/{task_id}/tool-result")
 def submit_coding_task_tool_result(
     task_id: int,
@@ -1116,6 +1228,8 @@ def submit_coding_task_tool_result(
             409,
             "Stored coding task state is invalid; refusing to change its execution record.",
         )
+    if resolve_task_permission_mode(task.task, state.get("permission_mode", "auto")) == "read_only":
+        raise HTTPException(403, "This task is read-only; command execution and command approvals are disabled.")
     tool_history = state.get("tool_history", [])
     if not isinstance(tool_history, list):
         raise HTTPException(
@@ -1150,6 +1264,9 @@ def submit_coding_task_tool_result(
     }
     tool_history.append(result_record)
     state["tool_history"] = tool_history
+    # Keep the Ollama native function-call transcript consistent with the desktop
+    # approval result before the task resumes and the model sees the conversation.
+    _update_native_tool_result_message(state, result_record)
     state["pending_approval"] = None
     task.execution_state = json.dumps(state)
     task.status = "executing"
@@ -1174,6 +1291,14 @@ def submit_coding_task_tool_result(
 @app.post("/api/coding-tasks/{task_id}/approve")
 def approve_coding_task(task_id: int, payload: CodingTaskApprovalRequest, request: Request, db: Session = Depends(get_db)):
     require_local_agent_tools(request)
+    task = db.query(CodingTask).filter(CodingTask.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Coding task not found.")
+    state = _load_json_field(task.execution_state, {}, "coding_task.execution_state")
+    if not isinstance(state, dict):
+        state = {}
+    if resolve_task_permission_mode(task.task, state.get("permission_mode", "auto")) == "read_only":
+        raise HTTPException(403, "This task is read-only; proposed workspace changes cannot be approved.")
     orchestrator = CodingAgentOrchestrator(db)
     try:
         result = orchestrator.apply_approved_changes(task_id, approved_paths=payload.approved_paths)

@@ -13,16 +13,21 @@ class TaskContext:
         project_name: str,
         workspace_root: str,
         max_iterations: int = 12,
+        permission_mode: str = "workspace_write",
     ):
         self.task_id = task_id
         self.goal = goal
         self.project_name = project_name
         self.workspace_root = workspace_root
         self.max_iterations = max_iterations
+        self.permission_mode = permission_mode if permission_mode in {"read_only", "workspace_write"} else "workspace_write"
         self.iteration = 0
         self.status = "queued"
         self.plan: list[dict[str, Any]] = []
         self.tool_history: list[dict[str, Any]] = []
+        # Ollama tool-calling messages (assistant tool_calls + tool results) survive
+        # task pauses/restarts and are continued on the next agent turn.
+        self.agent_messages: list[dict[str, Any]] = []
         self.proposals: dict[str, dict[str, Any]] = {}
         self.pending_approval: dict[str, Any] | None = None
         self.provider: str | None = None
@@ -30,6 +35,9 @@ class TaskContext:
         self.summary: str = ""
         self.error_message: str | None = None
         self.failed_call_counts: dict[str, int] = {}
+        self.repeated_call_counts: dict[str, int] = {}
+        self.inspection_cache: dict[str, dict[str, Any]] = {}
+        self.no_progress_count = 0
 
     @property
     def proposal_set_id(self) -> str:
@@ -79,8 +87,10 @@ class TaskContext:
             "status": self.status,
             "iteration": self.iteration,
             "max_iterations": self.max_iterations,
+            "permission_mode": self.permission_mode,
             "plan": self.plan,
             "tool_history": self.tool_history,
+            "agent_messages": self.agent_messages,
             "pending_approval": self.pending_approval,
             "provider": self.provider,
             "model": self.model,
@@ -89,4 +99,7 @@ class TaskContext:
             "summary": self.summary,
             "error_message": self.error_message,
             "failed_call_counts": self.failed_call_counts,
+            "repeated_call_counts": self.repeated_call_counts,
+            "inspection_cache": self.inspection_cache,
+            "no_progress_count": self.no_progress_count,
         }

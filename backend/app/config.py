@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     ollama_embedding_model: str = Field(default="nomic-embed-text", validation_alias="OLLAMA_EMBEDDING_MODEL")
     ollama_num_ctx: int = Field(default=8192, validation_alias="OLLAMA_NUM_CTX")
     ollama_num_predict: int = Field(default=4096, validation_alias="OLLAMA_NUM_PREDICT")
+    ollama_keep_alive: str = Field(default="10m", validation_alias="OLLAMA_KEEP_ALIVE")
+    ollama_coding_temperature: float = Field(default=0.1, validation_alias="OLLAMA_CODING_TEMPERATURE")
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.8-flash", validation_alias="GEMINI_MODEL")
     gemini_thinking_level: Literal["LOW", "MEDIUM", "HIGH"] = Field(

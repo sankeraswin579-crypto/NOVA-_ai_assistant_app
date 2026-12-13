@@ -7,7 +7,7 @@ const fs = require('fs')
 const crypto = require('crypto')
 const projectAccess = require('./project-access.cjs')
 const { assertProjectId, assertTrustedRenderer } = require('./electron-security.cjs')
-const { supportsLocalProviderDiscovery, waitForBackendReady } = require('./backend-startup.cjs')
+const { supportsDesktopCodingCapabilities, waitForBackendReady } = require('./backend-startup.cjs')
 
 // Permit isolated development smoke tests without changing a user's normal profile.
 // Production launches do not set this variable and keep Electron's standard data path.
@@ -104,6 +104,71 @@ ipcMain.handle('nova:ensure-local-api', async event => {
   assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
   const ready = await startBackend()
   return { ready, url: defaultApiUrl, message: ready ? 'Local Nova API is ready.' : 'Local Nova API could not start. Check the desktop backend logs and packaged sidecar.' }
+})
+
+function findOllamaExecutable() {
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Ollama', 'ollama.exe'),
+        path.join(process.env.PROGRAMFILES || '', 'Ollama', 'ollama.exe'),
+      ]
+    : ['/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/usr/bin/ollama']
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return 'ollama'
+}
+
+function checkLocalOllamaTags(baseUrl = 'http://127.0.0.1:11434') {
+  return new Promise(resolve => {
+    let target
+    try { target = new URL('/api/tags', baseUrl) } catch { resolve(false); return }
+    const client = target.protocol === 'https:' ? https : http
+    const req = client.get(target, { timeout: 1500 }, res => {
+      res.resume()
+      resolve(res.statusCode >= 200 && res.statusCode < 300)
+    })
+    req.on('error', () => resolve(false))
+    req.on('timeout', () => { req.destroy(); resolve(false) })
+  })
+}
+
+ipcMain.handle('nova:start-ollama', async event => {
+  assertTrustedRenderer(event, mainWindow, isDev, process.resourcesPath)
+  const ollamaUrl = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434'
+  let parsed
+  try { parsed = new URL(ollamaUrl) } catch { return { started: false, ready: false, message: 'Configured OLLAMA_BASE_URL is invalid.' } }
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+    return { started: false, ready: false, message: 'Local Ollama startup only supports loopback URLs.' }
+  }
+  if (await checkLocalOllamaTags(ollamaUrl)) {
+    return { started: false, ready: true, message: 'Local Ollama is already running.' }
+  }
+  const exe = findOllamaExecutable()
+  let spawnErr = null
+  try {
+    const child = spawn(exe, ['serve'], {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      shell: false,
+    })
+    child.on('error', err => { spawnErr = err })
+    child.unref()
+  } catch (err) {
+    return { started: false, ready: false, message: `Could not launch Ollama: ${err.message}` }
+  }
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline) {
+    if (spawnErr) {
+      return { started: false, ready: false, message: `Ollama executable not found or failed to launch (${spawnErr.message}). Install Ollama from ollama.com.` }
+    }
+    if (await checkLocalOllamaTags(ollamaUrl)) {
+      return { started: true, ready: true, message: 'Started local Ollama service.' }
+    }
+    await new Promise(r => setTimeout(r, 350))
+  }
+  return { started: true, ready: false, message: 'Launched Ollama, but it is still warming up. Retry model discovery in a moment.' }
 })
 
 ipcMain.handle('nova:test-provider-generation', async (event, provider, model, apiBase, mode = 'cloud-only') => {
@@ -564,7 +629,7 @@ function inspectLocalApi(url = defaultApiUrl) {
         }
         try {
           const health = JSON.parse(body)
-          resolve(supportsLocalProviderDiscovery(health) ? 'ready' : 'incompatible')
+          resolve(supportsDesktopCodingCapabilities(health) ? 'ready' : 'incompatible')
         } catch {
           resolve('incompatible')
         }
@@ -616,7 +681,9 @@ async function startBackendOnce() {
   const child = spawn(executable, args, {
     cwd,
     windowsHide: true,
-    stdio: ['ignore', 'ignore', 'pipe'],
+    // Keep both streams for startup diagnostics; the backend must not inherit
+    // Electron's stdout handles, which can keep packaged launches alive on quit.
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
       NOVA_DATABASE_URL: process.env.NOVA_DATABASE_URL || `sqlite:///${path.join(app.getPath('userData'), 'nova.db').replace(/\\/g, '/')}`,
@@ -630,6 +697,11 @@ async function startBackendOnce() {
     const line = chunk.toString().replace(/(api[_ -]?key\s*[:=]\s*)\S+/ig, '$1[redacted]')
     startupLog = `${startupLog}${line}`.slice(-12000)
     console.error('Nova backend:', line.trimEnd())
+  })
+  child.stdout.on('data', chunk => {
+    const line = chunk.toString().replace(/(api[_ -]?key\s*[:=]\s*)\S+/ig, '$1[redacted]')
+    startupLog = `${startupLog}${line}`.slice(-12000)
+    console.info('Nova backend:', line.trimEnd())
   })
   child.on('error', error => {
     spawnError = error
@@ -678,4 +750,21 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', () => { if (backendProcess && !backendProcess.killed) backendProcess.kill() })
+app.on('before-quit', () => {
+  // Do not leave project test/build processes running after Nova closes.
+  for (const command of activeAgentCommands.values()) {
+    try { command.cancel() } catch (error) {
+      console.error('Could not cancel an active agent command during shutdown:', error.message)
+    }
+  }
+  activeAgentCommands.clear()
+
+  if (backendProcess && !backendProcess.killed) {
+    backendProcess.kill('SIGTERM')
+    const child = backendProcess
+    const forceStop = setTimeout(() => {
+      if (backendProcess === child && !child.killed) child.kill('SIGKILL')
+    }, 5000)
+    forceStop.unref()
+  }
+})

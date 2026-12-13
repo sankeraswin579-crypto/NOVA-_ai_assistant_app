@@ -1,5 +1,22 @@
 # Changelog
 
+## Nova AI Desktop 1.5.1
+
+- Allow safe nested directory inspection without weakening file-extension or ignored-directory rules.
+- Normalize tool arguments before duplicate detection, cache successful directory/search results, and persist that context across task recovery.
+- Give repeated failures bounded retries with actionable alternate steps; stop only after repeated no-progress hints or the overall no-progress budget.
+- Guide the model to read inventory-selected source/test files after inspection and cap directory-only exploration.
+- Add regression coverage for nested directory reads, normalized/cache reuse, distinct paths and repeated-failure recovery.
+
+## Nova AI Desktop 1.5.0
+
+- Prevent an exhausted agent loop from reporting success without verification.
+- Reject duplicate execution requests for the same active task.
+- Capture packaged backend stdout and stderr in startup diagnostics and request a graceful shutdown before forced cleanup.
+- Preserve the supervised approval flow; destructive and command execution safeguards remain in place.
+
+Known limitations: real model-backed end-to-end acceptance requires a reachable Ollama model or configured cloud credentials. Windows installer creation requires a valid signing certificate; an unsigned installer is not produced by the release script.
+
 ## Nova AI Desktop 1.3.0
 
 - Recover local coding-agent JSON generations when Ollama truncates a stream, without exposing partial responses.

@@ -172,6 +172,9 @@ class AIResult:
     # Token counts as reported by the provider, when it reports them:
     # {"prompt_tokens": int, "completion_tokens": int}
     usage: dict | None = None
+    # Native Ollama function calls are kept separate from assistant text.
+    tool_calls: list[dict] | None = None
+    assistant_message: dict | None = None
 
 
 def _is_loopback_url(value: str) -> bool:
@@ -238,12 +241,29 @@ def _provider_order(mode: RoutingMode, preferred: ProviderName | None) -> list[P
     return order
 
 
-def _normalize_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-    return [
-        {"role": item["role"], "content": item["content"]}
-        for item in messages
-        if item.get("role") in {"system", "user", "assistant"} and isinstance(item.get("content"), str)
-    ]
+def _normalize_messages(messages: list[dict]) -> list[dict]:
+    """Keep the Ollama chat fields required for native tool-call round trips.
+
+    Other providers still receive their own adapter-specific message formats; this
+    normalizer is used only by Ollama. In particular, do not drop assistant
+    ``tool_calls`` or ``tool`` role messages between function-call turns.
+    """
+    normalized: list[dict] = []
+    for item in messages:
+        if not isinstance(item, dict) or item.get("role") not in {"system", "user", "assistant", "tool"}:
+            continue
+        content = item.get("content", "")
+        if not isinstance(content, str):
+            continue
+        message = {"role": item["role"], "content": content}
+        if item["role"] == "assistant" and isinstance(item.get("tool_calls"), list):
+            message["tool_calls"] = item["tool_calls"]
+        if item["role"] == "tool":
+            tool_name = item.get("tool_name") or item.get("name")
+            if isinstance(tool_name, str) and tool_name.strip():
+                message["tool_name"] = tool_name.strip()
+        normalized.append(message)
+    return normalized
 
 
 def _record_usage(usage: dict | None, prompt_tokens, completion_tokens) -> None:
@@ -378,6 +398,56 @@ class ProviderAdapter(Protocol):
     async def check(self, config: ProviderConfig) -> dict: ...
 
 
+_EMBEDDING_MODEL_MARKERS = (
+    "embed",
+    "nomic-embed",
+    "mxbai-embed",
+    "bge-",
+    "snowflake-arctic-embed",
+    "all-minilm",
+)
+_CODING_MODEL_MARKERS = (
+    "coder",
+    "codellama",
+    "codestral",
+    "deepseek-coder",
+    "devstral",
+    "qwen2.5-coder",
+    "qwen3-coder",
+    "starcoder",
+    "codegemma",
+    "opencoder",
+    "granite-code",
+)
+RECOMMENDED_CODING_MODELS = [
+    {"name": "qwen2.5-coder:7b", "label": "Qwen 2.5 Coder 7B", "note": "Strong local tool calling & code patching (~4.7 GB)"},
+    {"name": "qwen2.5-coder:3b", "label": "Qwen 2.5 Coder 3B", "note": "Fast lightweight coding model (~1.9 GB)"},
+    {"name": "qwen2.5-coder:14b", "label": "Qwen 2.5 Coder 14B", "note": "High-accuracy multi-file reasoning (~9.0 GB)"},
+    {"name": "llama3.2:3b", "label": "Llama 3.2 3B", "note": "Compact general chat & light coding (~2.0 GB)"},
+    {"name": "nomic-embed-text", "label": "Nomic Embed Text", "note": "Local embeddings for Knowledge files (~274 MB)"},
+]
+
+
+def _is_embedding_model(name: str) -> bool:
+    lower = name.lower()
+    return any(marker in lower for marker in _EMBEDDING_MODEL_MARKERS)
+
+
+def _is_coding_model(name: str) -> bool:
+    lower = name.lower()
+    return any(marker in lower for marker in _CODING_MODEL_MARKERS)
+
+
+def _pick_best_chat_model(models: list[dict]) -> str:
+    chat_models = [item for item in models if not item.get("is_embedding")]
+    if not chat_models:
+        return ""
+    coding = [item for item in chat_models if item.get("coding_capable")]
+    if coding:
+        return coding[0]["name"]
+    return chat_models[0]["name"]
+
+
 class OllamaAdapter:
     @staticmethod
     def _retryable(error: Exception) -> bool:
@@ -397,20 +467,173 @@ class OllamaAdapter:
         except ValueError:
             return None
 
+    async def list_running_models(self, config: ProviderConfig) -> list[dict]:
+        try:
+            async with httpx.AsyncClient(timeout=4) as client:
+                response = await client.get(f"{config.base_url.rstrip('/')}/api/ps")
+                if response.status_code == 404:
+                    return []
+                response.raise_for_status()
+            models = response.json().get("models", [])
+            return [
+                {
+                    "name": item["name"],
+                    "size": item.get("size"),
+                    "size_vram": item.get("size_vram"),
+                    "expires_at": item.get("expires_at"),
+                }
+                for item in models
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return []
+
     async def list_models(self, config: ProviderConfig) -> list[dict]:
         async with httpx.AsyncClient(timeout=8) as client:
             response = await client.get(f"{config.base_url.rstrip('/')}/api/tags")
             response.raise_for_status()
         models = response.json().get("models", [])
-        return [
-            {
-                "name": item["name"],
+        running_list = await self.list_running_models(config)
+        running_by_name = {item["name"]: item for item in running_list}
+        enriched = []
+        for item in models:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            name = item["name"]
+            details = item.get("details") if isinstance(item.get("details"), dict) else {}
+            running_info = running_by_name.get(name)
+            enriched.append({
+                "name": name,
                 "size": item.get("size"),
                 "modified_at": item.get("modified_at"),
-            }
-            for item in models
-            if isinstance(item, dict) and isinstance(item.get("name"), str)
-        ]
+                "family": details.get("family"),
+                "parameter_size": details.get("parameter_size"),
+                "quantization_level": details.get("quantization_level"),
+                "running": running_info is not None,
+                "size_vram": running_info.get("size_vram") if running_info else None,
+                "is_embedding": _is_embedding_model(name),
+                "coding_capable": _is_coding_model(name),
+            })
+        return enriched
+
+    async def pull_model(self, config: ProviderConfig, model: str) -> AsyncIterator[dict]:
+        timeout = httpx.Timeout(600, connect=10, read=120)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "POST",
+                f"{config.base_url.rstrip('/')}/api/pull",
+                json={"model": model, "stream": True},
+            ) as response:
+                if response.is_error:
+                    await response.aread()
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if data.get("error"):
+                        raise AIEngineError(f"Ollama pull failed: {_safe_provider_message(data['error'])}")
+                    total = data.get("total")
+                    completed = data.get("completed")
+                    percent = (
+                        round((completed / total) * 100, 1)
+                        if isinstance(total, (int, float)) and total > 0 and isinstance(completed, (int, float))
+                        else None
+                    )
+                    yield {
+                        "type": "progress",
+                        "status": data.get("status", "pulling"),
+                        "completed": completed,
+                        "total": total,
+                        "percent": percent,
+                    }
+
+    async def generate_with_tools(
+        self,
+        config: ProviderConfig,
+        model: str,
+        messages: list[dict],
+        tools: list[dict],
+        usage: dict | None = None,
+        temperature: float | None = None,
+    ) -> tuple[str, list[dict], dict]:
+        """Request one non-streaming Ollama response with native function tools.
+
+        A non-streaming response avoids exposing partial tool-call argument JSON to
+        the execution loop. Streaming remains unchanged for normal chat responses.
+        """
+        if not tools:
+            raise AIEngineError("Ollama native tool calling requires at least one tool definition.")
+
+        timeout = httpx.Timeout(300, connect=10, read=300)
+        options: dict[str, int | float] = {
+            "num_ctx": settings.ollama_num_ctx,
+            "num_predict": settings.ollama_num_predict,
+            "temperature": temperature if temperature is not None else settings.ollama_coding_temperature,
+        }
+        request_body: dict = {
+            "model": model,
+            "messages": _normalize_messages(messages),
+            "tools": tools,
+            "stream": False,
+            "options": options,
+        }
+        if settings.ollama_keep_alive:
+            request_body["keep_alive"] = settings.ollama_keep_alive
+
+        attempt = 0
+        while True:
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.post(
+                        f"{config.base_url.rstrip('/')}/api/chat",
+                        json=request_body,
+                    )
+                    response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or data.get("error"):
+                    error = data.get("error") if isinstance(data, dict) else "invalid response"
+                    raise AIEngineError(f"Ollama reported an error: {_safe_provider_message(error)}")
+                message = data.get("message")
+                if not isinstance(message, dict):
+                    raise AIEngineError("Ollama returned a response without an assistant message.")
+                content = message.get("content", "")
+                if not isinstance(content, str):
+                    content = ""
+                raw_tool_calls = message.get("tool_calls", [])
+                if raw_tool_calls is None:
+                    raw_tool_calls = []
+                if not isinstance(raw_tool_calls, list):
+                    raise AIEngineError("Ollama returned malformed native tool calls.")
+                tool_calls = [call for call in raw_tool_calls if isinstance(call, dict)]
+                if len(tool_calls) != len(raw_tool_calls):
+                    raise AIEngineError("Ollama returned a malformed native tool call entry.")
+                _record_usage(usage, data.get("prompt_eval_count"), data.get("eval_count"))
+                assistant_message = {"role": "assistant", "content": content}
+                if tool_calls:
+                    assistant_message["tool_calls"] = tool_calls
+                if data.get("done_reason") in {"length", "max_tokens"}:
+                    raise AIEngineError(
+                        "Ollama stopped at its output token limit. Reduce the task scope or increase OLLAMA_NUM_PREDICT."
+                    )
+                if not content.strip() and not tool_calls:
+                    raise AIEngineError("Ollama returned an empty response without a tool call.")
+                return content, tool_calls, assistant_message
+            except (httpx.HTTPError, AIEngineError) as exc:
+                retryable = self._retryable(exc)
+                if not retryable or attempt + 1 >= _OLLAMA_MAX_ATTEMPTS:
+                    if isinstance(exc, httpx.HTTPError):
+                        raise _provider_error("ollama", exc) from exc
+                    raise
+                delay = self._retry_after(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
+                if delay is None:
+                    delay = min(4.0, 0.5 * (2**attempt)) + random.uniform(0, 0.25)
+                logger.warning(
+                    "Ollama native tool request failed before a response (attempt %d/%d); retrying in %.2fs",
+                    attempt + 1, _OLLAMA_MAX_ATTEMPTS, delay,
+                )
+                attempt += 1
+                await asyncio.sleep(delay)
 
     async def stream(
         self,
@@ -419,6 +642,7 @@ class OllamaAdapter:
         messages: list[dict[str, str]],
         usage: dict | None = None,
         response_format: str | None = None,
+        temperature: float | None = None,
     ) -> AsyncIterator[str | ProviderNotice]:
         delivered_content = False
         attempt = 0
@@ -428,15 +652,25 @@ class OllamaAdapter:
             buffered_json: list[str] = []
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    request_body = {
+                    options: dict[str, int | float] = {
+                        "num_ctx": settings.ollama_num_ctx,
+                        "num_predict": settings.ollama_num_predict,
+                    }
+                    effective_temp = (
+                        temperature
+                        if temperature is not None
+                        else (settings.ollama_coding_temperature if response_format == "json" else None)
+                    )
+                    if effective_temp is not None:
+                        options["temperature"] = effective_temp
+                    request_body: dict = {
                         "model": model,
                         "messages": _normalize_messages(messages),
                         "stream": True,
-                        "options": {
-                            "num_ctx": settings.ollama_num_ctx,
-                            "num_predict": settings.ollama_num_predict,
-                        },
+                        "options": options,
                     }
+                    if settings.ollama_keep_alive:
+                        request_body["keep_alive"] = settings.ollama_keep_alive
                     if response_format:
                         request_body["format"] = response_format
                     async with client.stream(
@@ -784,6 +1018,22 @@ _ADAPTERS: dict[ProviderName, ProviderAdapter] = {
 
 
 class AIEngine:
+    async def _resolve_ollama_model(self, config: ProviderConfig, requested_model: str | None) -> str:
+        if requested_model and requested_model.strip():
+            return requested_model.strip()
+        if config.model:
+            return config.model
+        if not _is_loopback_url(config.base_url):
+            return ""
+        adapter = _ADAPTERS.get("ollama")
+        if not isinstance(adapter, OllamaAdapter):
+            return ""
+        try:
+            models = await adapter.list_models(config)
+            return _pick_best_chat_model(models)
+        except (httpx.HTTPError, KeyError, ValueError, TypeError):
+            return ""
+
     async def generate(
         self,
         messages: list[dict[str, str]],
@@ -794,6 +1044,8 @@ class AIEngine:
         allow_local_fallback: bool = False,
         on_status: Callable[[str], None] | None = None,
         response_format: str | None = None,
+        temperature: float | None = None,
+        tools: list[dict] | None = None,
     ) -> AIResult:
         if model and not provider:
             raise AIEngineError("Select a provider when choosing a specific model.", status_code=422)
@@ -801,13 +1053,22 @@ class AIEngine:
         last_error: AIEngineError | None = None
         first_error: str | None = None
         for name in _provider_order(mode, provider):
+            # A native tool-call transcript is specific to Ollama's function-call
+            # protocol. Do not send it to a text-only cloud adapter as a fallback.
+            if tools and name != "ollama":
+                continue
             if mode == "automatic" and name == "ollama" and not allow_local_fallback:
                 continue
             config = provider_config(name)
             selected_model = model.strip() if model and name == provider else config.model
+            if (
+                name == "ollama"
+                and not selected_model
+                and (mode == "local-only" or provider == "ollama" or (mode == "automatic" and allow_local_fallback))
+            ):
+                selected_model = await self._resolve_ollama_model(config, model if name == provider else None)
             if not config.configured and not (
                 name == "ollama"
-                and provider == "ollama"
                 and bool(selected_model)
                 and _is_loopback_url(config.base_url)
             ):
@@ -823,7 +1084,23 @@ class AIEngine:
                         if first_error is None:
                             first_error = str(last_error)
                         continue
-                stream_kwargs = {"response_format": response_format} if response_format and name in {"ollama", "gemini"} else {}
+                if name == "ollama" and tools:
+                    adapter = _ADAPTERS[name]
+                    if not isinstance(adapter, OllamaAdapter):
+                        raise AIEngineError("The configured Ollama adapter does not support native tool calling.")
+                    native_text, native_tool_calls, assistant_message = await adapter.generate_with_tools(
+                        config, selected_model, messages, tools, usage, temperature=temperature,
+                    )
+                    return AIResult(
+                        native_text.strip(), name, selected_model, first_error, usage or None,
+                        native_tool_calls or None, assistant_message,
+                    )
+
+                stream_kwargs: dict = {}
+                if response_format and name in {"ollama", "gemini"}:
+                    stream_kwargs["response_format"] = response_format
+                if temperature is not None and isinstance(_ADAPTERS[name], OllamaAdapter):
+                    stream_kwargs["temperature"] = temperature
                 async for part in _ADAPTERS[name].stream(config, selected_model, messages, usage, **stream_kwargs):
                     if isinstance(part, ProviderNotice):
                         logger.info("%s", part.details)
@@ -843,6 +1120,11 @@ class AIEngine:
                 if first_error is None:
                     first_error = str(last_error)
             result = ""
+        if tools and not last_error:
+            raise AIEngineError(
+                "Native coding-agent tool calling requires a configured local Ollama model. "
+                "Select Ollama or switch the coding agent to JSON-action mode with a cloud provider."
+            )
         if last_error:
             if mode != "local-only" and first_error and str(last_error) != first_error:
                 raise AIEngineError(f"All configured AI providers failed. {last_error}")
@@ -883,9 +1165,14 @@ class AIEngine:
                 continue
             config = provider_config(name)
             selected_model = model.strip() if model and name == provider else config.model
+            if (
+                name == "ollama"
+                and not selected_model
+                and (mode == "local-only" or provider == "ollama" or (mode == "automatic" and allow_local_fallback))
+            ):
+                selected_model = await self._resolve_ollama_model(config, model if name == provider else None)
             if not config.configured and not (
                 name == "ollama"
-                and provider == "ollama"
                 and bool(selected_model)
                 and _is_loopback_url(config.base_url)
             ):
@@ -894,7 +1181,9 @@ class AIEngine:
             usage: dict = {}
             try:
                 if mode == "automatic" and name == "ollama":
-                    local_status = await _ADAPTERS[name].check(config)
+                    local_status = await _ADAPTERS[name].check(
+                        ProviderConfig(config.name, selected_model, config.base_url, config.api_key)
+                    )
                     if not local_status.get("available"):
                         failures.append(local_status.get("message") or "Local Ollama is not available.")
                         continue
@@ -937,6 +1226,47 @@ class AIEngine:
                 )
         yield {"type": "error", "details": failures[-1]}
 
+    def get_ollama_config(self) -> dict:
+        return {
+            "base_url": settings.ollama_base_url,
+            "model": settings.ollama_model,
+            "embedding_model": settings.ollama_embedding_model,
+            "num_ctx": settings.ollama_num_ctx,
+            "num_predict": settings.ollama_num_predict,
+            "keep_alive": settings.ollama_keep_alive,
+            "coding_temperature": settings.ollama_coding_temperature,
+        }
+
+    def update_ollama_config(
+        self,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+        embedding_model: str | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+        keep_alive: str | None = None,
+        coding_temperature: float | None = None,
+    ) -> dict:
+        if base_url is not None:
+            cleaned_url = base_url.strip().rstrip("/")
+            if not _is_loopback_url(cleaned_url):
+                raise AIEngineError("Ollama must use a loopback URL (127.0.0.1, localhost, or ::1).", status_code=403)
+            settings.ollama_base_url = cleaned_url
+        if model is not None:
+            settings.ollama_model = model.strip()
+        if embedding_model is not None:
+            settings.ollama_embedding_model = embedding_model.strip() or "nomic-embed-text"
+        if num_ctx is not None:
+            settings.ollama_num_ctx = max(2048, min(131072, int(num_ctx)))
+        if num_predict is not None:
+            settings.ollama_num_predict = max(256, min(32768, int(num_predict)))
+        if keep_alive is not None:
+            settings.ollama_keep_alive = keep_alive.strip() or "10m"
+        if coding_temperature is not None:
+            settings.ollama_coding_temperature = max(0.0, min(1.0, float(coding_temperature)))
+        return self.get_ollama_config()
+
     async def list_ollama_models(self) -> dict:
         config = provider_config("ollama")
         if not _is_loopback_url(config.base_url):
@@ -950,24 +1280,52 @@ class AIEngine:
                 status_code=provider_error.status_code,
             ) from error
         names = [item["name"] for item in models]
+        running_models = [item for item in models if item.get("running")]
+        embedding_ready = any(
+            settings.ollama_embedding_model == n
+            or f"{settings.ollama_embedding_model}:latest" == n
+            or item.get("is_embedding")
+            for item, n in zip(models, names)
+        )
         configured_model_available = (
             not config.model
             or config.model in names
             or f"{config.model}:latest" in names
         )
+        suggested_model = _pick_best_chat_model(models)
         if names and not configured_model_available:
             message = f"Ollama is running, but configured chat model '{config.model}' is not installed."
         elif not names:
-            message = "Ollama is running, but no models are installed. Pull llama3.2:3b for chat and nomic-embed-text for document embeddings."
+            message = "Ollama is running, but no models are installed. Pull qwen2.5-coder:7b or llama3.2:3b for coding, and nomic-embed-text for embeddings."
         else:
             message = "Connected."
         return {
             "provider": "ollama",
             "available": bool(models) and configured_model_available,
-            "configured_model": config.model,
+            "base_url": config.base_url,
+            "configured_model": config.model or suggested_model,
+            "embedding_model": settings.ollama_embedding_model,
+            "embedding_ready": embedding_ready,
             "models": models,
+            "running_models": running_models,
+            "recommended_models": RECOMMENDED_CODING_MODELS,
+            "config": self.get_ollama_config(),
             "message": message,
         }
+
+    async def pull_ollama_model(self, model: str) -> AsyncIterator[dict]:
+        config = provider_config("ollama")
+        if not _is_loopback_url(config.base_url):
+            raise AIEngineError("Ollama must use a loopback URL for local model access.", status_code=403)
+        clean_model = model.strip()
+        if not clean_model or len(clean_model) > 160 or any(ch.isspace() for ch in clean_model):
+            raise AIEngineError("Enter a valid Ollama model tag (for example qwen2.5-coder:7b).", status_code=422)
+        try:
+            async for event in OllamaAdapter().pull_model(config, clean_model):
+                yield event
+            yield {"type": "done", "model": clean_model}
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+            raise _provider_error("ollama", error) from error
 
     async def check_provider(self, name: ProviderName, model: str | None = None) -> dict:
         config = provider_config(name)

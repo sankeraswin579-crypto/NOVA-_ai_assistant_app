@@ -2,10 +2,13 @@ function delay(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
 
-function supportsLocalProviderDiscovery(health) {
+function supportsDesktopCodingCapabilities(health) {
+  const capabilities = Array.isArray(health?.capabilities) ? health.capabilities : []
   return health?.status === 'ok'
-    && Array.isArray(health.capabilities)
-    && health.capabilities.includes('ollama-model-discovery')
+    && health.local_project_tools === true
+    && capabilities.includes('ollama-model-discovery')
+    && capabilities.includes('coding-agent')
+    && capabilities.includes('approval-gated-command-execution')
 }
 
 async function waitForBackendReady({
@@ -33,4 +36,4 @@ async function waitForBackendReady({
   throw new Error(`Local Nova API at ${url} did not become ready within ${timeoutMs} ms.`)
 }
 
-module.exports = { supportsLocalProviderDiscovery, waitForBackendReady }
+module.exports = { supportsDesktopCodingCapabilities, waitForBackendReady }

@@ -1,5 +1,7 @@
 # Nova AI Desktop
 
+Current development release: **1.5.1**. Agent runs that exhaust their iteration budget or stop without a successful verification command are reported as failed, duplicate run requests for an active task are rejected, and repeated tool calls receive bounded recovery guidance with cached directory/search context. Packaged backend startup captures both output streams for diagnostics and attempts graceful shutdown before forced cleanup.
+
 A cinematic dark-mode AI workspace with a React web UI, FastAPI backend, SQLite persistence, a multi-provider AI engine, and an Electron Windows desktop wrapper.
 
 ## Features

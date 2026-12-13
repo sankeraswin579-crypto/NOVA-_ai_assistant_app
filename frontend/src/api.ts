@@ -143,16 +143,47 @@ export type OllamaModel = {
   name: string
   size?: number | null
   modified_at?: string | null
+  family?: string | null
+  parameter_size?: string | null
+  quantization_level?: string | null
+  running?: boolean
+  size_vram?: number | null
+  is_embedding?: boolean
+  coding_capable?: boolean
+}
+export type OllamaRuntimeConfig = {
+  base_url: string
+  model: string
+  embedding_model: string
+  num_ctx: number
+  num_predict: number
+  keep_alive: string
+  coding_temperature: number
 }
 export type OllamaModelDiscovery = {
   provider: 'ollama'
   available: boolean
+  base_url?: string
   configured_model: string
+  embedding_model?: string
+  embedding_ready?: boolean
   models: OllamaModel[]
+  running_models?: { name: string; size?: number | null; size_vram?: number | null }[]
+  recommended_models?: { name: string; label: string; note: string }[]
+  config?: OllamaRuntimeConfig
   message: string
 }
 export async function discoverOllamaModels(base = LOCAL_API_BASE_URL): Promise<OllamaModelDiscovery> {
   return apiAtBaseUrl<OllamaModelDiscovery>(base, '/api/ai/ollama/models', {}, 8000)
+}
+export async function updateOllamaConfig(
+  payload: Partial<OllamaRuntimeConfig>,
+  base = LOCAL_API_BASE_URL,
+): Promise<OllamaRuntimeConfig> {
+  return apiAtBaseUrl<OllamaRuntimeConfig>(base, '/api/ai/ollama/config', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  }, 8000)
 }
 export async function streamApi(
   path: string,

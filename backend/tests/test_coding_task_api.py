@@ -67,6 +67,19 @@ def test_local_only_task_can_be_planned_without_cloud_consent(tmp_path, monkeypa
     assert response.json()["cloud_context_consent"] is False
 
 
+def test_active_coding_task_rejects_duplicate_run(tmp_path, monkeypatch):
+    task_data = _create_task(tmp_path, monkeypatch=monkeypatch)
+    with SessionLocal() as db:
+        task = db.query(CodingTask).filter(CodingTask.id == task_data["id"]).one()
+        task.status = "executing"
+        db.commit()
+
+    response = client.post(f"/api/coding-tasks/{task_data['id']}/run", json={"mode": "local-only"})
+
+    assert response.status_code == 409
+    assert "already active" in response.json()["detail"]
+
+
 def test_command_result_requires_current_approval_and_persists_execution_state(tmp_path, monkeypatch):
     task_data = _create_task(tmp_path, monkeypatch=monkeypatch)
     approval_id = "approval-token-123456"
@@ -76,6 +89,21 @@ def test_command_result_requires_current_approval_and_persists_execution_state(t
         task.execution_state = json.dumps({
             "iteration": 2,
             "tool_history": [],
+            "agent_messages": [
+                {"role": "system", "content": "Use native tools."},
+                {"role": "user", "content": "Run the tests."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "call-test-1", "function": {
+                        "name": "run_command", "arguments": {"command": "pytest -q", "timeout": 30},
+                    }}],
+                },
+                {"role": "tool", "tool_name": "run_command", "content": json.dumps({
+                    "status": "approval_required",
+                    "message": "The command has not run. Awaiting explicit user approval.",
+                })},
+            ],
             "pending_approval": {
                 "approval_id": approval_id,
                 "tool": "run_command",
@@ -100,6 +128,51 @@ def test_command_result_requires_current_approval_and_persists_execution_state(t
     assert state["pending_approval"] is None
     assert state["tool_history"][-1]["status"] == "success"
     assert state["tool_history"][-1]["output"]["output"] == "2 tests passed"
+    resumed_tool_message = state["agent_messages"][-1]
+    assert resumed_tool_message["role"] == "tool"
+    assert resumed_tool_message["tool_name"] == "run_command"
+    resumed_result = json.loads(resumed_tool_message["content"])
+    assert resumed_result["status"] == "success"
+    assert resumed_result["output"]["output"] == "2 tests passed"
+    assert "has not run" not in resumed_result.get("message", "")
+
+
+def test_rejected_command_updates_native_ollama_tool_message(tmp_path, monkeypatch):
+    task_data = _create_task(tmp_path, monkeypatch=monkeypatch)
+    approval_id = "approval-token-reject-123"
+    with SessionLocal() as db:
+        task = db.query(CodingTask).filter(CodingTask.id == task_data["id"]).one()
+        task.status = "awaiting_approval"
+        task.execution_state = json.dumps({
+            "iteration": 1,
+            "tool_history": [],
+            "agent_messages": [
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {
+                    "name": "run_command", "arguments": {"command": "pytest -q"},
+                }}]},
+                {"role": "tool", "tool_name": "run_command", "content": json.dumps({
+                    "status": "approval_required",
+                    "message": "The command has not run.",
+                })},
+            ],
+            "pending_approval": {
+                "approval_id": approval_id,
+                "tool": "run_command",
+                "parameters": {"command": "pytest -q", "timeout": 30},
+            },
+        })
+        db.commit()
+
+    response = client.post(
+        f"/api/coding-tasks/{task_data['id']}/tool-result",
+        json={"approval_id": approval_id, "approved": False, "exit_code": None, "output": ""},
+    )
+    assert response.status_code == 200
+    state = response.json()["execution_state"]
+    rejected_result = json.loads(state["agent_messages"][-1]["content"])
+    assert rejected_result["status"] == "error"
+    assert rejected_result["error"] == "User rejected command execution."
+    assert state["pending_approval"] is None
 
 
 def test_proposal_approval_applies_checkpoint_and_rollback_restores_file(tmp_path, monkeypatch):
@@ -178,3 +251,69 @@ def test_coding_task_sse_preserves_progress_and_provider_error(tmp_path, monkeyp
     assert '"type": "error"' in response.text
     assert "response may be truncated" in response.text
     assert '"type": "task_update"' in response.text
+
+
+def test_coding_task_auto_detects_and_persists_read_only_permission(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    response = client.post("/api/coding-tasks", json={
+        "task": (
+            "Inspect frontend/package.json and explain its scripts. "
+            "Do not modify any files or execute terminal commands."
+        ),
+        "project_name": "read-only-project",
+        "workspace_path": str(tmp_path),
+    })
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["permission_mode"] == "read_only"
+    assert data["execution_state"]["permission_mode"] == "read_only"
+
+
+def test_explicit_read_only_permission_is_persisted_for_ambiguous_task(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    response = client.post("/api/coding-tasks", json={
+        "task": "Review the workspace structure.",
+        "project_name": "read-only-project",
+        "workspace_path": str(tmp_path),
+        "permission_mode": "read_only",
+    })
+
+    assert response.status_code == 200
+    assert response.json()["permission_mode"] == "read_only"
+    assert response.json()["execution_state"]["permission_mode"] == "read_only"
+
+
+def test_read_only_task_rejects_command_result_submission_and_change_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.main.settings.local_project_tools", True)
+    response = client.post("/api/coding-tasks", json={
+        "task": "Inspect only. Do not modify any files or run terminal commands.",
+        "project_name": "read-only-project",
+        "workspace_path": str(tmp_path),
+    })
+    assert response.status_code == 200
+    task_data = response.json()
+
+    with SessionLocal() as db:
+        task = db.query(CodingTask).filter(CodingTask.id == task_data["id"]).one()
+        task.status = "awaiting_approval"
+        state = task.execution_state and json.loads(task.execution_state) or {}
+        state["pending_approval"] = {
+            "approval_id": "readonly-approval-id",
+            "tool": "run_command",
+            "parameters": {"command": "pytest -q", "timeout": 30},
+        }
+        task.execution_state = json.dumps(state)
+        db.commit()
+
+    command_result = client.post(
+        f"/api/coding-tasks/{task_data['id']}/tool-result",
+        json={"approval_id": "readonly-approval-id", "approved": True, "exit_code": 0, "output": "passed"},
+    )
+    change_approval = client.post(
+        f"/api/coding-tasks/{task_data['id']}/approve",
+        json={"approved_paths": []},
+    )
+
+    assert command_result.status_code == 403
+    assert change_approval.status_code == 403

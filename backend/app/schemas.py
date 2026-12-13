@@ -212,6 +212,7 @@ class CodingTaskCreate(BaseModel):
     project_name: str = Field(default="", max_length=255)
     workspace_path: str = Field(min_length=1, max_length=2000)
     cloud_context_consent: bool = False
+    permission_mode: Literal["auto", "read_only", "workspace_write"] = "auto"
 
 class CodingTaskPlanRequest(BaseModel):
     workspace_summary: str = Field(default="", max_length=20000)
@@ -301,3 +302,17 @@ class WriterRequest(BaseModel):
     mode: Literal["local-only", "cloud-only", "automatic", "local-first", "cloud-first"] | None = None
     provider: Literal["ollama", "gemini", "openai", "groq", "anthropic"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=160)
+
+
+class OllamaConfigUpdate(BaseModel):
+    base_url: str | None = Field(default=None, min_length=1, max_length=255)
+    model: str | None = Field(default=None, max_length=160)
+    embedding_model: str | None = Field(default=None, max_length=160)
+    num_ctx: int | None = Field(default=None, ge=2048, le=131072)
+    num_predict: int | None = Field(default=None, ge=256, le=32768)
+    keep_alive: str | None = Field(default=None, max_length=32)
+    coding_temperature: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class OllamaPullRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=160)

@@ -1,16 +1,30 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { supportsLocalProviderDiscovery, waitForBackendReady } = require('../backend-startup.cjs')
+const { supportsDesktopCodingCapabilities, waitForBackendReady } = require('../backend-startup.cjs')
 
 function runningChild() {
   return { exitCode: null, signalCode: null }
 }
 
-test('rejects a healthy but outdated API that lacks local model discovery', () => {
-  assert.equal(supportsLocalProviderDiscovery({ status: 'ok' }), false)
-  assert.equal(supportsLocalProviderDiscovery({
+test('requires the complete local coding-agent and approval capability set', () => {
+  assert.equal(supportsDesktopCodingCapabilities({ status: 'ok' }), false)
+  assert.equal(supportsDesktopCodingCapabilities({
     status: 'ok',
     capabilities: ['ollama-model-discovery'],
+  }), false)
+  assert.equal(supportsDesktopCodingCapabilities({
+    status: 'ok',
+    local_project_tools: true,
+    capabilities: ['ollama-model-discovery', 'coding-agent'],
+  }), false)
+  assert.equal(supportsDesktopCodingCapabilities({
+    status: 'ok',
+    local_project_tools: true,
+    capabilities: [
+      'ollama-model-discovery',
+      'coding-agent',
+      'approval-gated-command-execution',
+    ],
   }), true)
 })
 

@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('novaDesktop', {
   getApiUrl: () => ipcRenderer.invoke('nova:get-api-url'),
   setApiUrl: (url) => ipcRenderer.invoke('nova:set-api-url', url),
   discoverOllamaModels: () => ipcRenderer.invoke('nova:discover-ollama-models'),
+  startOllama: () => ipcRenderer.invoke('nova:start-ollama'),
   ensureLocalApi: () => ipcRenderer.invoke('nova:ensure-local-api'),
   testProviderGeneration: (provider, model, apiBase, mode) => ipcRenderer.invoke('nova:test-provider-generation', provider, model, apiBase, mode),
   chooseProject: () => ipcRenderer.invoke('nova:choose-project'),

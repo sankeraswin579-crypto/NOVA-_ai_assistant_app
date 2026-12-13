@@ -86,10 +86,36 @@ declare global {
       discoverOllamaModels: () => Promise<{
         provider: 'ollama'
         available: boolean
+        base_url?: string
         configured_model: string
-        models: { name: string; size?: number | null; modified_at?: string | null }[]
+        embedding_model?: string
+        embedding_ready?: boolean
+        models: {
+          name: string
+          size?: number | null
+          modified_at?: string | null
+          family?: string | null
+          parameter_size?: string | null
+          quantization_level?: string | null
+          running?: boolean
+          size_vram?: number | null
+          is_embedding?: boolean
+          coding_capable?: boolean
+        }[]
+        running_models?: { name: string; size?: number | null; size_vram?: number | null }[]
+        recommended_models?: { name: string; label: string; note: string }[]
+        config?: {
+          base_url: string
+          model: string
+          embedding_model: string
+          num_ctx: number
+          num_predict: number
+          keep_alive: string
+          coding_temperature: number
+        }
         message: string
       }>
+      startOllama?: () => Promise<{ started: boolean; ready: boolean; message: string }>
       ensureLocalApi: () => Promise<{ ready: boolean; url: string; message: string }>
       testProviderGeneration: (provider: 'ollama' | 'gemini' | 'automatic', model: string | undefined, apiBase: string, mode: 'local-only' | 'cloud-only' | 'automatic') => Promise<{ provider: 'ollama' | 'gemini'; model: string; text: string }>
       chooseProject: () => Promise<{ id: string; name: string; rootPath?: string; files: string[]; intelligence?: WorkspaceIntelligence } | null>

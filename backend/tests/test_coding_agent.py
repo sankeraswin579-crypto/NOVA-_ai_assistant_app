@@ -5,9 +5,10 @@ import subprocess
 import sys
 
 from app.agents.tool_registry import ToolRegistry
-from app.agents.tool_schemas import RunCommandInput, TOOL_DEFINITIONS
+from app.agents.tool_schemas import RunCommandInput, TOOL_DEFINITIONS, ToolResult
 from app.agents.execution_loop import ExecutionLoop
 from app.agents.task_context import TaskContext
+from app.workspace.file_operations import WorkspaceSecurityError, list_workspace_directory
 from app.workspace.checkpoint_manager import (
     apply_proposals_atomically,
     prepare_checkpoint_manifest,
@@ -46,6 +47,123 @@ def test_planner_receives_workspace_file_inventory_and_avoids_auth_path_bias(mon
     assert "tests/test_greeter.py" in summary
     assert "README.md" in summary
     assert ".env" not in summary
+
+
+def test_directory_listing_accepts_nested_folder_names_and_rejects_ignored_paths(tmp_path):
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_app.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    ignored = tmp_path / "node_modules"
+    ignored.mkdir()
+    (ignored / "package.json").write_text("{}", encoding="utf-8")
+
+    result = list_workspace_directory(str(tmp_path), "tests", depth=1)
+    assert [item["path"] for item in result["entries"]] == ["tests/test_app.py"]
+    with pytest.raises(WorkspaceSecurityError, match="forbidden"):
+        list_workspace_directory(str(tmp_path), "node_modules", depth=1)
+
+
+def test_repeated_directory_calls_reuse_cache_and_distinct_directories_are_inspected(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src").mkdir()
+    responses = [
+        {"tool": "list_directory", "parameters": {"path": "tests"}},
+        {"tool": "list_directory", "parameters": {"path": "tests", "depth": 2}},
+        {"tool": "list_directory", "parameters": {"path": "src", "depth": 1}},
+    ]
+
+    async def next_action(*args, **kwargs):
+        action = responses.pop(0)
+        return AIResult(json.dumps({"thought": "Inspect the requested directory.", "action": action, "is_complete": False}), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", next_action)
+    context = TaskContext(411, "Inspect project files", "temporary", str(tmp_path), max_iterations=4)
+    registry = ToolRegistry(str(tmp_path))
+    real_execute = registry.execute
+    actual_calls = []
+
+    def count_real_calls(tool, params):
+        actual_calls.append((tool, params))
+        return real_execute(tool, params)
+
+    registry.execute = count_real_calls
+    loop = ExecutionLoop(context, registry)
+
+    assert asyncio.run(loop.step()) is True
+    assert asyncio.run(loop.step()) is True
+    assert context.tool_history[-1]["output"]["_cached_reuse"] is True
+    assert asyncio.run(loop.step()) is True
+    assert len(actual_calls) == 2
+    assert [call[1]["path"] for call in actual_calls] == ["tests", "src"]
+    assert "CACHED DIRECTORY RESULTS" in loop._build_turn_prompt()
+
+
+def test_repeated_failed_tool_gets_bounded_recovery_hints_before_task_stops(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    responses = [
+        {"thought": "Inspect the requested file.", "action": {"tool": "read_file", "parameters": {"path": "missing.py"}}, "is_complete": False}
+        for _ in range(8)
+    ]
+
+    async def repeat_action(*args, **kwargs):
+        return AIResult(json.dumps(responses.pop(0)), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", repeat_action)
+    context = TaskContext(412, "Inspect a missing file", "temporary", str(tmp_path), max_iterations=10)
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    for _ in range(6):
+        assert asyncio.run(loop.step()) is True
+        assert context.status != "failed"
+    assert asyncio.run(loop.step()) is False
+    assert context.status == "failed"
+    assert context.failed_call_counts[next(iter(context.failed_call_counts))] == 2
+    assert "failed 2 times" in context.tool_history[-1]["error"]
+    assert "no progress" in context.error_message
+
+
+def test_plan_advances_from_relevant_successful_file_evidence_only(tmp_path):
+    context = TaskContext(413, "Inspect then implement", "temporary", str(tmp_path))
+    context.plan = [
+        {"id": 1, "description": "Inspect backend/test_main.py", "status": "in_progress"},
+        {"id": 2, "description": "Implement the backend endpoint", "status": "pending"},
+    ]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    loop._advance_plan_from_observation(
+        "read_file", {"path": "backend/test_main.py"},
+        ToolResult(tool="read_file", status="success", output={"content": "test content"}),
+    )
+    assert context.plan[0]["status"] == "completed"
+    assert context.plan[1]["status"] == "in_progress"
+
+
+def test_inspection_plan_waits_for_all_named_source_files(tmp_path):
+    context = TaskContext(414, "Inspect project", "temporary", str(tmp_path))
+    context.plan = [
+        {"id": 1, "description": "Inspect backend/main.py and backend/test_main.py", "status": "in_progress"},
+        {"id": 2, "description": "Implement the feature", "status": "pending"},
+    ]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+    first = ToolResult(tool="read_file", status="success", output={"content": "source"})
+    context.record_tool_execution("read_file", {"path": "backend/main.py"}, first)
+    loop._advance_plan_from_observation("read_file", {"path": "backend/main.py"}, first)
+    assert context.plan[0]["status"] == "in_progress"
+
+    second = ToolResult(tool="read_file", status="success", output={"content": "tests"})
+    context.record_tool_execution("read_file", {"path": "backend/test_main.py"}, second)
+    loop._advance_plan_from_observation("read_file", {"path": "backend/test_main.py"}, second)
+    assert context.plan[0]["status"] == "completed"
+    assert context.plan[1]["status"] == "in_progress"
+
+    loop._advance_plan_from_observation(
+        "edit_file", {"path": "backend/main.py"},
+        ToolResult(tool="edit_file", status="error", output=None, error="write rejected"),
+    )
+    assert context.plan[1]["status"] == "in_progress"
 
 
 def test_execution_loop_requires_successful_read_before_existing_file_edits(monkeypatch, tmp_path):
@@ -240,6 +358,26 @@ def test_execution_loop_reports_provider_failures_without_generic_success(monkey
     assert any(event["type"] == "error" and "runner is loading" in event["message"] for event in events)
 
 
+def test_execution_loop_does_not_report_success_after_iteration_budget_without_verification(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    async def inspect(*args, **kwargs):
+        return AIResult(json.dumps({
+            "thought": "I inspected the workspace inventory.",
+            "action": {"tool": "list_directory", "parameters": {"path": "."}},
+            "is_complete": False,
+        }), "ollama", "llama3.2:3b")
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", inspect)
+    context = TaskContext(22, "Implement and verify a feature", "temporary", str(tmp_path), max_iterations=1)
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    assert asyncio.run(loop.step()) is True
+    assert asyncio.run(loop.step()) is False
+    assert context.status == "failed"
+    assert "budget exhausted" in context.error_message
+
+
 def test_execution_loop_recovers_bad_arguments_and_stops_repeated_tool_calls(monkeypatch, tmp_path):
     from app.ai_engine import AIResult
 
@@ -266,7 +404,7 @@ def test_execution_loop_recovers_bad_arguments_and_stops_repeated_tool_calls(mon
     assert "content" in context.tool_history[-1]["error"]
     assert asyncio.run(loop.step()) is True  # corrected arguments stage a proposal
     assert asyncio.run(loop.step()) is True  # repeated call is rejected without executing again
-    assert "Repeated the identical tool call" in context.tool_history[-1]["error"]
+    assert "exact action already succeeded" in context.tool_history[-1]["error"]
     assert asyncio.run(loop.step()) is False
 
     assert context.status == "awaiting_approval"
@@ -599,3 +737,340 @@ def test_git_tools_in_workspace(tmp_path):
     lg = registry.execute("git_log", {"limit": 5})
     assert lg.status == "success"
     assert any("initial" in line for line in lg.output["commits"])
+
+
+def test_find_files_and_get_symbols_tools(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "auth_service.py").write_text(
+        "class AuthService:\n    def verify_token(self, token: str) -> bool:\n        return bool(token)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_auth.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    registry = ToolRegistry(str(tmp_path))
+    found = registry.execute("find_files", {"pattern": "*auth*"})
+    assert found.status == "success"
+    assert sorted(item["path"] for item in found.output["files"]) == ["src/auth_service.py", "tests/test_auth.py"]
+
+    syms = registry.execute("get_symbols", {"path": "src/auth_service.py"})
+    assert syms.status == "success"
+    names = [s["name"] for s in syms.output["symbols"]]
+    assert "AuthService" in names
+    assert "verify_token" in names
+
+
+def test_patch_file_tolerates_trailing_whitespace_and_returns_line_hint(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_text("def hello():   \n    return 'world'\n", encoding="utf-8")
+    registry = ToolRegistry(str(tmp_path))
+
+    res = registry.execute("patch_file", {
+        "path": "app.py",
+        "search": "def hello():\n    return 'world'",
+        "replace": "def hello():\n    return 'nova'",
+    })
+    assert res.status == "success"
+    assert "return 'nova'" in res.output["proposed_content"]
+
+    miss = registry.execute("patch_file", {
+        "path": "app.py",
+        "search": "def hello():\n    return 'missing'",
+        "replace": "x",
+    })
+    assert miss.status == "error"
+    assert "Closest lines around L1" in miss.error
+
+
+def test_execution_loop_normalizes_local_ollama_json_quirks_and_pins_context(tmp_path):
+    (tmp_path / "mod.py").write_text("ALPHA = 1\nBETA = 2\n", encoding="utf-8")
+    context = TaskContext(77, "Inspect mod.py", "demo", str(tmp_path))
+    registry = ToolRegistry(str(tmp_path))
+    loop = ExecutionLoop(context, registry)
+
+    raw = (
+        "<think>Thinking about reading the file.</think>\n"
+        '{"reasoning":"Read mod.py","action":{"tool":"patch_file","file_path":"mod.py","old_text":"ALPHA = 1","new_text":"ALPHA = 2"},"is_complete":false,"extra_note":"ignored"}'
+    )
+    parsed = loop._parse_model_response(raw)
+    assert parsed["thought"] == "Read mod.py"
+    assert parsed["action"] == {
+        "tool": "patch_file",
+        "parameters": {"path": "mod.py", "search": "ALPHA = 1", "replace": "ALPHA = 2"},
+    }
+
+    read_res = registry.execute("read_file", {"path": "mod.py"})
+    context.record_tool_execution("read_file", {"path": "mod.py"}, read_res)
+    for idx in range(6):
+        context.record_tool_execution("list_directory", {"path": "."}, ToolResult(tool="list_directory", status="success", output={"entries": []}))
+    prompt = loop._build_turn_prompt()
+    assert "PINNED CONTEXT" in prompt
+    assert "L1: ALPHA = 1" in prompt
+
+
+
+def test_native_ollama_conversation_compaction_keeps_complete_recent_turns(tmp_path):
+    from app.agents.execution_loop import ExecutionLoop, MAX_NATIVE_CONVERSATION_MESSAGES
+
+    context = TaskContext(9900, "Inspect a repository", "temporary", str(tmp_path), max_iterations=30)
+    context.agent_messages = [{"role": "system", "content": "native tool system"}]
+    for index in range(12):
+        context.agent_messages.extend([
+            {"role": "user", "content": f"Inspect turn {index}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {
+                "name": "list_directory", "arguments": {"path": f"src/{index}"},
+            }}]},
+            {"role": "tool", "tool_name": "list_directory", "content": json.dumps({
+                "status": "success", "output": {"entries": [f"file-{index}.py"]},
+            })},
+        ])
+
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+    loop._compact_native_conversation()
+
+    messages = context.agent_messages
+    assert messages[0] == {"role": "system", "content": "native tool system"}
+    assert messages[1]["role"] == "user"
+    assert len(messages[1:]) <= MAX_NATIVE_CONVERSATION_MESSAGES
+    for index, message in enumerate(messages):
+        if message.get("role") == "tool":
+            assert index > 1
+            assert messages[index - 1].get("role") == "assistant"
+            assert messages[index - 1].get("tool_calls")
+    assert any(message.get("content") == "Inspect turn 11" for message in messages)
+
+
+def test_execution_loop_executes_ollama_native_tool_call_and_saves_tool_conversation(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    target = tmp_path / "demo.py"
+    target.write_text("VALUE = 42\n", encoding="utf-8")
+    assistant_message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call-read-1",
+            "function": {"name": "read_file", "arguments": {"path": "demo.py"}},
+        }],
+    }
+
+    async def native_tool_generation(*args, **kwargs):
+        assert kwargs["tools"]
+        return AIResult(
+            "", "ollama", "llama3.2:3b",
+            tool_calls=assistant_message["tool_calls"],
+            assistant_message=assistant_message,
+        )
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", native_tool_generation)
+    context = TaskContext(9901, "Inspect demo.py", "temporary", str(tmp_path), max_iterations=3)
+    context.plan = [{"id": 1, "description": "Read demo.py", "status": "in_progress"}]
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path)))
+
+    assert asyncio.run(loop.step()) is True
+    assert context.tool_history[-1]["tool"] == "read_file"
+    assert context.tool_history[-1]["status"] == "success"
+    assert context.agent_messages[-2] == assistant_message
+    assert context.agent_messages[-1]["role"] == "tool"
+    assert context.agent_messages[-1]["tool_name"] == "read_file"
+    assert '"status": "success"' in context.agent_messages[-1]["content"]
+    serialized = context.serialize_state()
+    assert serialized["agent_messages"] == context.agent_messages
+
+
+def test_read_only_permission_blocks_native_write_tool_before_workspace_changes(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    created = tmp_path / "must-not-exist.py"
+    assistant_message = {
+        "role": "assistant",
+        "content": "I will create a helper.",
+        "tool_calls": [{
+            "id": "call-create-denied",
+            "function": {
+                "name": "create_file",
+                "arguments": {"path": "must-not-exist.py", "content": "print('no')\n"},
+            },
+        }],
+    }
+
+    async def request_write_tool(*args, **kwargs):
+        available = {item["function"]["name"] for item in kwargs["tools"]}
+        assert "create_file" not in available
+        assert "read_file" in available
+        return AIResult(
+            assistant_message["content"],
+            "ollama",
+            "qwen2.5-coder:3b",
+            tool_calls=assistant_message["tool_calls"],
+            assistant_message=assistant_message,
+        )
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", request_write_tool)
+    context = TaskContext(
+        9902, "Inspect only; do not modify any files.", "temporary", str(tmp_path),
+        permission_mode="read_only",
+    )
+    registry = ToolRegistry(str(tmp_path), permission_mode="read_only")
+    loop = ExecutionLoop(context, registry, provider="ollama", model="qwen2.5-coder:3b")
+
+    assert asyncio.run(loop.step()) is False
+    assert context.status == "failed"
+    assert "Permission violation" in context.error_message
+    assert not created.exists()
+    assert context.tool_history[-1]["tool"] == "create_file"
+    assert context.tool_history[-1]["status"] == "error"
+    assert context.agent_messages[-1]["role"] == "tool"
+    assert "read-only" in context.agent_messages[-1]["content"]
+
+
+def test_read_only_tool_registry_independently_rejects_write_and_command_tools(tmp_path):
+    registry = ToolRegistry(str(tmp_path), permission_mode="read_only")
+
+    create_result = registry.execute("create_file", {
+        "path": "blocked.py",
+        "content": "VALUE = 1\n",
+    })
+    command_result = registry.execute("run_command", {
+        "command": "pytest -q",
+        "timeout": 30,
+    })
+
+    assert create_result.status == "error"
+    assert command_result.status == "error"
+    assert "read-only" in create_result.error
+    assert "read-only" in command_result.error
+    assert not (tmp_path / "blocked.py").exists()
+
+
+def test_task_context_serializes_read_only_permission_for_resume(tmp_path):
+    context = TaskContext(
+        9903, "Read-only inspection", "temporary", str(tmp_path), permission_mode="read_only",
+    )
+
+    restored = context.serialize_state()
+
+    assert restored["permission_mode"] == "read_only"
+
+
+def test_read_only_mode_filters_write_tools_and_allows_file_inspection(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    target = tmp_path / "package.json"
+    target.write_text('{"name":"demo"}', encoding="utf-8")
+    observed_tool_names = []
+
+    async def read_with_filtered_tools(*args, **kwargs):
+        observed_tool_names.extend(item["function"]["name"] for item in kwargs["tools"])
+        assistant_message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-read-only",
+                "function": {"name": "read_file", "arguments": {"path": "package.json"}},
+            }],
+        }
+        return AIResult(
+            "", "ollama", "qwen2.5-coder:3b",
+            tool_calls=assistant_message["tool_calls"],
+            assistant_message=assistant_message,
+        )
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", read_with_filtered_tools)
+    context = TaskContext(
+        9904, "Read-only inspection of package.json", "temporary", str(tmp_path),
+        permission_mode="read_only",
+    )
+    loop = ExecutionLoop(context, ToolRegistry(str(tmp_path), permission_mode="read_only"),
+                         provider="ollama", model="qwen2.5-coder:3b")
+
+    assert asyncio.run(loop.step()) is True
+    assert "read_file" in observed_tool_names
+    assert "create_file" not in observed_tool_names
+    assert "edit_file" not in observed_tool_names
+    assert "patch_file" not in observed_tool_names
+    assert "delete_file" not in observed_tool_names
+    assert "run_command" not in observed_tool_names
+    assert context.tool_history[-1]["status"] == "success"
+
+
+def test_permission_mode_detects_read_only_language_without_overblocking_no_command_requests():
+    from app.agents.task_permissions import resolve_task_permission_mode
+
+    assert resolve_task_permission_mode(
+        "Read frontend/package.json. Do not modify, create, or delete any files. Do not execute terminal commands."
+    ) == "read_only"
+    assert resolve_task_permission_mode("Inspect only and explain what the source does.") == "read_only"
+    assert resolve_task_permission_mode("Implement the fix, but do not run terminal commands.") == "workspace_write"
+    assert resolve_task_permission_mode("Review and do not modify README; update the source file.") == "workspace_write"
+    assert resolve_task_permission_mode("Review the workspace", "read_only") == "read_only"
+
+
+def test_read_only_planner_prompt_and_fallback_do_not_request_edits(monkeypatch):
+    from app.ai_engine import AIResult
+    from app.agents.planner import generate_initial_plan
+
+    captured = []
+
+    async def malformed_plan(messages, **kwargs):
+        captured.extend(messages)
+        return AIResult("plain text, not a plan", "ollama", "qwen2.5-coder:3b")
+
+    monkeypatch.setattr("app.agents.planner.engine.generate", malformed_plan)
+    plan = asyncio.run(generate_initial_plan(
+        "Inspect frontend/package.json. Do not modify any files.",
+        "temporary",
+        permission_mode="read_only",
+    ))
+
+    assert "TASK PERMISSION: READ-ONLY" in captured[-1]["content"]
+    assert len(plan) == 2
+    assert all("edit" not in step["description"].lower() for step in plan)
+    assert all("stage" not in step["description"].lower() for step in plan)
+
+
+def test_execution_loop_recovers_text_embedded_ollama_tool_calls(tmp_path):
+    loop = ExecutionLoop(TaskContext(101, "Inspect", "demo", str(tmp_path)), ToolRegistry(str(tmp_path)))
+
+    p1 = loop._parse_model_response('```json\n{"name": "list_directory", "arguments": {"path": ".", "depth": 2}}\n```')
+    assert p1["is_complete"] is False
+    assert p1["action"] == {"tool": "list_directory", "parameters": {"path": ".", "depth": 2}}
+
+    p2 = loop._parse_model_response('<tool_call>{"name": "read_file", "arguments": {"file_path": "app.py"}}</tool_call>')
+    assert p2["action"] == {"tool": "read_file", "parameters": {"path": "app.py"}}
+
+    p3 = loop._parse_model_response('{"function": {"name": "search_files", "arguments": "{\\"query\\": \\"add\\"}"}}')
+    assert p3["action"] == {"tool": "search_files", "parameters": {"query": "add"}}
+
+
+def test_read_only_task_completes_after_inspection_without_run_command(monkeypatch, tmp_path):
+    from app.ai_engine import AIResult
+
+    (tmp_path / "app.py").write_text("def hello():\n    return 'world'\n", encoding="utf-8")
+    context = TaskContext(102, "Inspect app.py and explain it.", "demo", str(tmp_path), permission_mode="read_only")
+    context.plan = [{"id": 1, "description": "Read app.py", "status": "pending"}]
+    registry = ToolRegistry(str(tmp_path), permission_mode="read_only")
+    loop = ExecutionLoop(context, registry, mode="local-only", provider="ollama", model="qwen2.5-coder:3b")
+
+    responses = iter([
+        AIResult(
+            "",
+            "ollama",
+            "qwen2.5-coder:3b",
+            tool_calls=[{"function": {"name": "read_file", "arguments": {"path": "app.py"}}}],
+        ),
+        AIResult(
+            '{"thought":"I read app.py.","action":null,"completed_step_id":1,"is_complete":true,"summary":"app.py defines hello() returning world."}',
+            "ollama",
+            "qwen2.5-coder:3b",
+        ),
+    ])
+
+    async def fake_generate(*args, **kwargs):
+        return next(responses)
+
+    monkeypatch.setattr("app.agents.execution_loop.engine.generate", fake_generate)
+    assert asyncio.run(loop.step()) is True
+    assert asyncio.run(loop.step()) is False
+    assert context.status == "completed"
+    assert "hello()" in context.summary
