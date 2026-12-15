@@ -1,6 +1,6 @@
 # Nova AI Desktop
 
-Current development release: **1.5.1**. Agent runs that exhaust their iteration budget or stop without a successful verification command are reported as failed, duplicate run requests for an active task are rejected, and repeated tool calls receive bounded recovery guidance with cached directory/search context. Packaged backend startup captures both output streams for diagnostics and attempts graceful shutdown before forced cleanup.
+Current development release: **1.6.0**. Nova Desktop includes a local coding agent connected to Ollama on your computer. It can inspect a selected project, propose or apply code changes under the chosen review mode, and verify work with approved project tests. Coding-agent tasks use the configured local Ollama model; chat's cloud-routing options do not route project code to a cloud model.
 
 A cinematic dark-mode AI workspace with a React web UI, FastAPI backend, SQLite persistence, a multi-provider AI engine, and an Electron Windows desktop wrapper.
 
@@ -17,6 +17,7 @@ A cinematic dark-mode AI workspace with a React web UI, FastAPI backend, SQLite 
 - AI code-change proposals with per-file review, explicit OS confirmation, stale-file checks, and backups
 - Approved project test runs with bounded output and optional local-model failure explanations
 - Supervised Agent Command Center with Architect, Developer, QA, and Security roles, shared task logs, and per-change approvals
+- Local Ollama coding agent with repository tools, configurable review-first or checkpointed editing, and verified task outcomes
 - Create, search, edit, and delete notes
 - PDF, DOCX, and TXT document extraction, local Ollama embeddings, vector retrieval, and cited Writer answers
 - Web mode and Windows desktop packaging path

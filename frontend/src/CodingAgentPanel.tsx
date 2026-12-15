@@ -608,9 +608,9 @@ export default function CodingAgentPanel({
             </button>
           </div>
         </div>
-        <h2>Nova Autonomous Coder</h2>
+        <h2>Nova Local Coding Agent</h2>
         <p className="agent-panel-sub">
-          Inspects repositories, plans multi-file changes, runs tests & builds, repairs errors, and reviews diffs with checkpoint rollback.
+          Connected to your local Ollama model. Inspects repositories, plans code changes, and verifies work with approved project tests.
         </p>
       </div>
 
@@ -767,7 +767,7 @@ export default function CodingAgentPanel({
           </div>
           <div className="agent-workspace-banner">
             <Zap size={14} />
-            <div><strong>AI routing: {providerMode}</strong><span>{ollamaStatus || agentProviderStatus}</span>{providerTestStatus && <span role="status">{providerTestStatus}</span>}</div>
+            <div><strong>Local Ollama · {ollamaModel || 'No model selected'}</strong><span>{ollamaStatus || agentProviderStatus}</span>{providerTestStatus && <span role="status">{providerTestStatus}</span>}</div>
             <div style={{ display: 'flex', gap: '6px' }}>
               {onStartOllama && providerMode !== 'cloud-only' && !ollamaModels.length && (
                 <button className="primary-button" disabled={startingOllama || busy} onClick={() => void handleStartOllama()}>
