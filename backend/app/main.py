@@ -14,10 +14,11 @@ from sqlalchemy import desc
 import json
 from .config import settings
 from .database import SessionLocal, ensure_schema, get_db
-from .models import AgentRun, Conversation, Message, Note, UserMemory, Document, ProjectMemory, CodingTask, CodingTaskEvent, CodingCheckpoint
+from .models import AgentRun, Conversation, Message, Note, UserMemory, PersonalTask, Document, ProjectMemory, CodingTask, CodingTaskEvent, CodingCheckpoint
 from .schemas import (
     AgentExecutionRequest, AgentRunCreate, AgentRunEventCreate, AgentRunOut,
     AgentRunStatusUpdate, ChatRequest, ConversationOut, NoteIn, NoteOut, UserMemoryIn, UserMemoryOut,
+    PersonalTaskCreate, PersonalTaskUpdate, PersonalTaskOut,
     DocumentIn, ProjectMemoryIn, ProjectMemoryOut, ProjectProposalOut, ProjectProposalRequest,
     ProjectTestExplanationRequest, RepositoryIndexRequest,
     WorkspaceArchitectureSummaryRequest, WorkspaceArchitectureSummaryOut, WriterRequest,
@@ -307,9 +308,24 @@ def _persistent_context(
     current_conversation_id: int | None = None,
     current_message: str = "",
 ) -> list[tuple[str, str]]:
-    """Recall saved facts plus recent and relevant turns from other conversations."""
+    """Recall saved facts, open personal tasks, and relevant turns from other conversations."""
     memories = db.query(UserMemory).order_by(UserMemory.updated_at.desc()).limit(30).all()
     context = [("Remembered about the user", item.content) for item in memories]
+    open_tasks = (
+        db.query(PersonalTask)
+        .filter(PersonalTask.status == "open")
+        .order_by(PersonalTask.created_at.desc())
+        .limit(25)
+        .all()
+    )
+    if open_tasks:
+        task_lines = [
+            f"- [{t.priority}] {t.title}"
+            + (f" (due {t.due_date})" if t.due_date else "")
+            + (f": {t.notes[:160]}" if t.notes.strip() else "")
+            for t in open_tasks
+        ]
+        context.append(("Open personal tasks & reminders", "\n".join(task_lines)))
 
     query_terms = {
         token.casefold() for token in re.findall(r"[\w'-]{3,}", current_message)
@@ -368,6 +384,27 @@ def _forget_explicit_request(db: Session, message: str) -> None:
             db.delete(memory)
     db.commit()
 
+def _capture_personal_task_request(db: Session, message: str) -> None:
+    """Capture explicit natural-language reminders/to-dos as PersonalTask items."""
+    match = re.match(
+        r"^\s*(?:please\s+)?(?:remind\s+me\s+to|add\s+(?:a\s+)?(?:task|todo|to-do|reminder)\s*[:\-]?\s*|todo\s*[:\-]\s*)(.+?)\s*[.!?]*\s*$",
+        message,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return
+    title = match.group(1).strip()
+    if not title or len(title) > 240 or _contains_sensitive_project_value(title):
+        return
+    exists = (
+        db.query(PersonalTask)
+        .filter(PersonalTask.status == "open", PersonalTask.title.ilike(title))
+        .first()
+    )
+    if not exists:
+        db.add(PersonalTask(title=title, priority="medium", status="open"))
+        db.commit()
+
 @app.get("/api/memories", response_model=list[UserMemoryOut])
 def list_memories(db: Session = Depends(get_db)):
     return db.query(UserMemory).order_by(UserMemory.updated_at.desc()).all()
@@ -388,6 +425,67 @@ def delete_memory(memory_id: int = ApiPath(gt=0), db: Session = Depends(get_db))
     if not memory:
         raise HTTPException(404, "Memory not found.")
     db.delete(memory)
+    db.commit()
+    return {"deleted": True}
+
+@app.get("/api/assistant/tasks", response_model=list[PersonalTaskOut])
+def list_personal_tasks(status: str | None = None, db: Session = Depends(get_db)):
+    query = db.query(PersonalTask)
+    if status in {"open", "done"}:
+        query = query.filter(PersonalTask.status == status)
+    return query.order_by(PersonalTask.status.asc(), PersonalTask.updated_at.desc(), PersonalTask.id.desc()).all()
+
+@app.post("/api/assistant/tasks", response_model=PersonalTaskOut)
+def create_personal_task(payload: PersonalTaskCreate, db: Session = Depends(get_db)):
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(422, "Task title is required.")
+    if _contains_sensitive_project_value(title) or _contains_sensitive_project_value(payload.notes):
+        raise HTTPException(422, "Tasks cannot contain credentials or secrets.")
+    task = PersonalTask(
+        title=title,
+        notes=payload.notes.strip(),
+        due_date=payload.due_date.strip() if payload.due_date and payload.due_date.strip() else None,
+        priority=payload.priority,
+        status="open",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+@app.patch("/api/assistant/tasks/{task_id}", response_model=PersonalTaskOut)
+def update_personal_task(task_id: int = ApiPath(gt=0), payload: PersonalTaskUpdate = ..., db: Session = Depends(get_db)):
+    task = db.query(PersonalTask).filter(PersonalTask.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Task not found.")
+    if payload.title is not None:
+        clean_title = payload.title.strip()
+        if not clean_title:
+            raise HTTPException(422, "Task title cannot be empty.")
+        if _contains_sensitive_project_value(clean_title):
+            raise HTTPException(422, "Tasks cannot contain credentials or secrets.")
+        task.title = clean_title
+    if payload.notes is not None:
+        if _contains_sensitive_project_value(payload.notes):
+            raise HTTPException(422, "Tasks cannot contain credentials or secrets.")
+        task.notes = payload.notes.strip()
+    if payload.due_date is not None:
+        task.due_date = payload.due_date.strip() or None
+    if payload.priority is not None:
+        task.priority = payload.priority
+    if payload.status is not None:
+        task.status = payload.status
+    db.commit()
+    db.refresh(task)
+    return task
+
+@app.delete("/api/assistant/tasks/{task_id}")
+def delete_personal_task(task_id: int = ApiPath(gt=0), db: Session = Depends(get_db)):
+    task = db.query(PersonalTask).filter(PersonalTask.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Task not found.")
+    db.delete(task)
     db.commit()
     return {"deleted": True}
 
@@ -457,6 +555,7 @@ async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get
     ]
     _remember_explicit_request(db, payload.message)
     _forget_explicit_request(db, payload.message)
+    _capture_personal_task_request(db, payload.message)
     memory_notes = _persistent_context(db, conversation.id, payload.message) + saved_notes
     user_msg = Message(conversation_id=conversation.id, role="user", content=payload.message)
     db.add(user_msg)
@@ -508,6 +607,7 @@ async def stream_chat(payload: ChatRequest, request: Request, db: Session = Depe
     ]
     _remember_explicit_request(db, payload.message)
     _forget_explicit_request(db, payload.message)
+    _capture_personal_task_request(db, payload.message)
     memory_notes = _persistent_context(db, conversation_id, payload.message) + saved_notes
     db.add(Message(conversation_id=conversation_id, role="user", content=payload.message))
     db.commit()

@@ -316,3 +316,30 @@ class OllamaConfigUpdate(BaseModel):
 
 class OllamaPullRequest(BaseModel):
     model: str = Field(min_length=1, max_length=160)
+
+
+class PersonalTaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    notes: str = Field(default="", max_length=4000)
+    due_date: str | None = Field(default=None, max_length=40)
+    priority: Literal["low", "medium", "high"] = "medium"
+
+
+class PersonalTaskUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    notes: str | None = Field(default=None, max_length=4000)
+    due_date: str | None = Field(default=None, max_length=40)
+    priority: Literal["low", "medium", "high"] | None = None
+    status: Literal["open", "done"] | None = None
+
+
+class PersonalTaskOut(BaseModel):
+    id: int
+    title: str
+    notes: str
+    due_date: str | None = None
+    priority: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    model_config = {"from_attributes": True}

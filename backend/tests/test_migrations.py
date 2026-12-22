@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, inspect
 from app.database import Base, LEGACY_COLUMNS, _backend_root, _get_alembic_config, ensure_schema
 from app.models import Conversation, Message, Note  # noqa: F401  (register tables on Base)
 
-HEAD_REVISION = "0005_user_memories"
+HEAD_REVISION = "0006_personal_tasks"
 
 
 def _tables(database_path):
@@ -90,7 +90,7 @@ def test_creates_the_full_schema_on_an_empty_database(tmp_path):
     assert {
         "conversations", "messages", "notes", "documents",
         "document_chunks", "agent_runs", "project_memory",
-        "coding_tasks", "coding_task_events", "checkpoints", "user_memories", "alembic_version",
+        "coding_tasks", "coding_task_events", "checkpoints", "user_memories", "personal_tasks", "alembic_version",
     } <= _tables(database_path)
     assert _revision(database_path) == HEAD_REVISION
 

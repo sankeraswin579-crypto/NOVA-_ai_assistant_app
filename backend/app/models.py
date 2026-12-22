@@ -128,3 +128,14 @@ class CodingCheckpoint(Base):
     created_at = Column(DateTime, default=_utcnow, nullable=False)
 
     task = relationship("CodingTask", back_populates="checkpoints")
+
+class PersonalTask(Base):
+    __tablename__ = "personal_tasks"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(240), nullable=False)
+    notes = Column(Text, nullable=False, default="")
+    due_date = Column(String(40), nullable=True)
+    priority = Column(String(16), nullable=False, default="medium")
+    status = Column(String(16), nullable=False, default="open")
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow, nullable=False)

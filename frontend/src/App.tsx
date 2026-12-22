@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowUp, Bot, Check, ChevronDown, Code2, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
+import { Activity, ArrowUp, Bot, Check, CheckSquare, ChevronDown, Code2, Copy, FileText, FolderOpen, Globe2, MessageSquare, Plus, Save, Search, Send, Settings2, Sparkles, Trash2, Wifi, WifiOff, X, Zap, Play, WandSparkles, Users } from 'lucide-react'
 import {
   ApiError, api, apiAtBaseUrl, discoverOllamaModels, getApiBaseUrl, getCloudApiBaseUrl,
   isNovaDesktopApp, LOCAL_API_BASE_URL, persistApiBaseUrl, streamApi, testApiBaseUrl, updateOllamaConfig,
@@ -8,6 +8,7 @@ import {
 import ProjectWorkspace from './ProjectWorkspace'
 import AgentCommandCenter from './AgentCommandCenter'
 import CodingAgentPanel from './CodingAgentPanel'
+import PersonalAssistantHub, { type PersonalTask, type UserMemoryItem } from './PersonalAssistantHub'
 import { resolveChatRoute, type ChatRoute, type ProviderMode } from './providerRouting'
 import MarkdownMessage from './MarkdownMessage'
 import { buildCodingAgentTask, isCodingIntent } from './codingIntent'
@@ -33,13 +34,13 @@ const defaultBots: AutoBot[] = [
 ]
 
 const starterPrompts = [
-  { icon: '✦', title: 'Plan a project', text: 'Help me plan a small project with milestones and risks.' },
-  { icon: '⌘', title: 'Explain a concept', text: 'Explain how Retrieval-Augmented Generation works in simple terms.' },
-  { icon: '↗', title: 'Write something', text: 'Help me draft a clear, professional project description.' },
+  { icon: '✦', title: 'Daily briefing', text: 'Give me a concise daily briefing of my open tasks, priorities, and recent notes.' },
+  { icon: '☑', title: 'Capture a reminder', text: 'Remind me to review my project goals tomorrow morning.' },
+  { icon: '↗', title: 'Draft & polish', text: 'Help me draft a clear, professional update for my current project.' },
 ]
 
 export default function App() {
-  const [view, setView] = useState<'chat' | 'notes' | 'documents' | 'autobots' | 'project' | 'agents'>(() => (
+  const [view, setView] = useState<'chat' | 'assistant-hub' | 'notes' | 'documents' | 'autobots' | 'project' | 'agents'>(() => (
     isNovaDesktopApp() ? 'agents' : 'chat'
   ))
   const [agentTab, setAgentTab] = useState<'coder' | 'command'>('coder')
@@ -48,6 +49,8 @@ export default function App() {
   const [conversationId, setConversationId] = useState<number | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [notes, setNotes] = useState<Note[]>([])
+  const [personalTasks, setPersonalTasks] = useState<PersonalTask[]>([])
+  const [memories, setMemories] = useState<UserMemoryItem[]>([])
   const [noteTitle, setNoteTitle] = useState('')
   const [noteContent, setNoteContent] = useState('')
   const [editingNote, setEditingNote] = useState<number | null>(null)
@@ -215,11 +218,16 @@ export default function App() {
       }
     }
     try {
-      const [ns, ds] = await Promise.all([
-        api<Note[]>('/api/notes'), api<any[]>('/api/documents')
+      const [ns, ds, tsRes, memRes] = await Promise.all([
+        api<Note[]>('/api/notes'),
+        api<any[]>('/api/documents'),
+        api<PersonalTask[]>('/api/assistant/tasks').catch(() => [] as PersonalTask[]),
+        api<UserMemoryItem[]>('/api/memories').catch(() => [] as UserMemoryItem[]),
       ])
       setNotes(ns)
       setDocuments(ds)
+      setPersonalTasks(tsRes)
+      setMemories(memRes)
       setOnline(true)
     } catch {
       setOnline(false)
@@ -262,6 +270,11 @@ export default function App() {
     if (prompt.trim()) setInput('')
     setAgentTab('coder')
     setView('agents')
+  }
+
+  function askAssistantFromHub(prompt: string) {
+    setView('chat')
+    void sendMessage(prompt)
   }
 
   async function sendMessage(text = input) {
@@ -713,11 +726,12 @@ export default function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark"><Sparkles size={21}/></div><div><div className="brand-name">NOVA AI<span>•</span></div><div className="brand-caption">PERSONAL AI CODING AGENT</div></div></div>
+      <div className="brand"><div className="brand-mark"><Sparkles size={21}/></div><div><div className="brand-name">NOVA AI<span>•</span></div><div className="brand-caption">PERSONAL ASSISTANT &amp; CODING AGENT</div></div></div>
       <button className="new-chat" onClick={newChat}><Plus size={17}/> New conversation <span>Ctrl K</span></button>
       <div className="nav-label">WORKSPACE</div>
       <button className={`nav-item ${view==='agents'&&agentTab==='coder'?'active':''}`} onClick={()=>{setView('agents');setAgentTab('coder')}}><Code2 size={17}/> Coding Agent</button>
       <button className={`nav-item ${view==='chat'?'active':''}`} onClick={()=>setView('chat')}><MessageSquare size={17}/> AI Assistant</button>
+      <button className={`nav-item ${view==='assistant-hub'?'active':''}`} onClick={()=>setView('assistant-hub')}><CheckSquare size={17}/> Tasks &amp; Memory <span className="nav-count">{personalTasks.filter(t=>t.status==='open').length}</span></button>
       <button className={`nav-item ${view==='project'?'active':''}`} onClick={()=>setView('project')}><FolderOpen size={17}/> Project Explorer</button>
       <button className={`nav-item ${view==='agents'&&agentTab==='command'?'active':''}`} onClick={()=>{setView('agents');setAgentTab('command')}}><Users size={17}/> Agent Command Center</button>
       <button className={`nav-item ${view==='notes'?'active':''}`} onClick={()=>setView('notes')}><FileText size={17}/> Notes <span className="nav-count">{notes.length}</span></button>
@@ -735,7 +749,7 @@ export default function App() {
     </aside>
     <main className="main-area">
       <header className="topbar">
-        <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{view==='chat'?'AI Assistant':view==='project'?'Project Explorer':view==='agents'?(agentTab==='coder'?'Coding Agent':'Agent Command Center'):view==='notes'?'Notes':view==='documents'?'Knowledge files':'AI Autobots'}</strong></div>
+        <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{view==='chat'?'AI Assistant':view==='assistant-hub'?'Tasks & Memory':view==='project'?'Project Explorer':view==='agents'?(agentTab==='coder'?'Coding Agent':'Agent Command Center'):view==='notes'?'Notes':view==='documents'?'Knowledge files':'AI Autobots'}</strong></div>
         <div className="top-actions"><div className={`connection ${online?'connected':''}`}>{online?<Wifi size={14}/>:<WifiOff size={14}/>} {online?'API connected':'API disconnected'}</div><label className="flex items-center gap-2 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300"><span>Mode</span><select aria-label="Workspace mode" className="bg-transparent text-slate-100 outline-none" value={view==='agents'&&agentTab==='coder'?'coding-agent':'normal-chat'} onChange={event=>event.target.value==='coding-agent'?openCodingAgent(input):setView('chat')}><option value="normal-chat">Normal Chat</option><option value="coding-agent">Coding Agent</option></select></label>{view==='chat'&&<><button className="subtle-button" onClick={()=>openCodingAgent(input)} title="Switch to the local coding agent"><Code2 size={14}/> Switch to Coding Agent</button><button className="subtle-button" onClick={()=>{setAgentTab('command');setView('agents')}} title="Open the Agent Command Center"><Users size={14}/> Agent Center</button></>}<label className="flex items-center gap-2 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300"><span>Provider</span><select aria-label="AI provider mode" className="bg-transparent text-slate-100 outline-none" value={providerMode} disabled={busy||botBusy} onChange={event=>changeProviderMode(event.target.value)}><option value="local-only">Local Only</option><option value="cloud-only">Cloud Only</option><option value="automatic">Automatic</option></select></label><div className="ai-runtime-pill" title={activeAI || 'No AI response yet'}><span className={aiOnline===false?'offline-dot':providerMode==='local-only'?'local-dot':'cloud-dot'}/>{aiOnline===false?'AI offline':activeAI || (providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic')}</div><button className="icon-button" title="Settings" onClick={()=>setShowSettings(true)}><Settings2 size={17}/></button></div>
       </header>
       {view==='chat' && <section className="chat-view">
@@ -753,6 +767,15 @@ export default function App() {
         </div>}
         <div className="composer-wrap">{projectContext&&<div className="project-context-chip"><FolderOpen size={14}/><span><strong>{projectContext.name}</strong> · {projectContext.paths.length} files selected · relevant retrieval</span><button title="Remove project context" onClick={()=>setProjectContext(null)}><X size={14}/></button></div>}<div className="composer"><button className="composer-plus" title="Import a document" onClick={()=>document.getElementById('chat-file')?.click()}><Plus size={18}/></button><button className="composer-plus" title="Choose local project" onClick={()=>void chooseProject()}><FolderOpen size={17}/></button><input id="chat-input" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void sendMessage()}}} placeholder="Ask Nova anything..." /><input id="chat-file" type="file" accept=".txt,.pdf,.docx" hidden onChange={e=>void importDocument(e.target.files?.[0])}/><span className="composer-mode" title={activeAI || providerMode}><span className={providerMode==='local-only'?'local-dot':'cloud-dot'}/>{providerMode==='local-only'?'Local Only':providerMode==='cloud-only'?'Cloud Only':'Automatic'}<ChevronDown size={13}/></span><button className="send-button" disabled={!input.trim()||busy} onClick={()=>void sendMessage()}><Send size={16}/></button></div><div className="composer-foot"><span><span className="tiny-lock">◇</span> {projectContext?'Project context stays local':providerMode==='local-only'?'Local-only mode blocks all cloud AI requests':providerMode==='automatic'&&!isNovaDesktopApp()?'Automatic mode uses Gemini in web browsers; use Nova Desktop for local Ollama.':'Cloud mode sends prompts to the configured Gemini service.'}</span><span>Enter to send <kbd>↵</kbd></span></div></div>
       </section>}
+      {view==='assistant-hub' && (
+        <PersonalAssistantHub
+          tasks={personalTasks}
+          memories={memories}
+          onRefresh={() => refresh()}
+          onNotify={notify}
+          onAskAssistant={askAssistantFromHub}
+        />
+      )}
       {view==='project'&&<ProjectWorkspace project={projectSelection} selectedPaths={selectedProjectPaths} onChooseProject={()=>void chooseProject()} onAttachToChat={attachProject} onRefresh={refreshProject} onTogglePath={toggleProjectPath} onSendToCodingAgent={(prompt)=>{setPendingAgentPrompt(prompt);setView('agents');setAgentTab('coder')}}/>}
       {view==='agents' && (
         <section className="content-view agent-view-container">
